@@ -1,5 +1,6 @@
 import type { ModuleId, TagColor } from "@/lib/modules";
-import { at } from "@/lib/mock/now";
+import { NOW, at } from "@/lib/mock/now";
+import { mulberry32 } from "@/lib/mock/random";
 
 /* ------------------------------------------------------------------ */
 /* Companies                                                           */
@@ -147,3 +148,29 @@ export const DEALS: Deal[] = [
 ];
 
 export const OPEN_PIPELINE = DEALS.filter((d) => d.stage !== "won").reduce((sum, d) => sum + d.amount, 0);
+
+/* ------------------------------------------------------------------ */
+/* Audience growth (Home, SITE_SPEC 7.1)                               */
+/* ------------------------------------------------------------------ */
+
+/** Contacts + subscribers today. */
+export const AUDIENCE_TOTAL = 15_541;
+
+/**
+ * New audience members per day for the last 180 days (oldest first, today last).
+ * Seeded and calibrated so the last 30 days add exactly 1,304.
+ */
+export const AUDIENCE_DAILY: number[] = (() => {
+  const rand = mulberry32(7141);
+  const weekday = [0.6, 1.1, 1.18, 1.12, 1.08, 0.94, 0.58];
+  const today = new Date(NOW.getFullYear(), NOW.getMonth(), NOW.getDate());
+  const raw = Array.from({ length: 180 }, (_, k) => {
+    const back = 179 - k;
+    const d = new Date(today.getFullYear(), today.getMonth(), today.getDate() - back);
+    return 43 * Math.exp((-Math.log(1.14) / 30) * back) * weekday[d.getDay()] * (1 + 0.3 * (rand() - 0.5));
+  });
+  const last30 = raw.slice(-30).reduce((s, v) => s + v, 0);
+  const out = raw.map((v) => Math.max(1, Math.round((v * 1304) / last30)));
+  out[179] += 1304 - out.slice(-30).reduce((s, v) => s + v, 0);
+  return out;
+})();

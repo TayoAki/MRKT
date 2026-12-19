@@ -12,6 +12,7 @@ import {
   PencilSimpleLine,
   Stethoscope,
   TextT,
+  Tray,
   UsersThree,
   type Icon,
   type IconWeight,
@@ -32,6 +33,7 @@ const ICONS: Record<NavItem["icon"], Icon> = {
   MagnifyingGlass,
   Stethoscope,
   CalendarDots,
+  Tray,
 };
 
 /** Nav row icon in its module tone (Twenty colors object icons). */

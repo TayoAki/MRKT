@@ -17,7 +17,8 @@ export type NavItem = {
     | "ChartBar"
     | "MagnifyingGlass"
     | "Stethoscope"
-    | "CalendarDots";
+    | "CalendarDots"
+    | "Tray";
   count?: string;
   /** Two-key "go to" shortcut, e.g. ["G", "P"]. */
   keys?: [string, string];
@@ -42,6 +43,7 @@ export const NAV: NavGroup[] = [
       { label: "Campaigns", href: "/app/email", module: "email", icon: "PaperPlaneTilt", keys: ["G", "E"] },
       { label: "Compose", href: "/app/email/compose", module: "email", icon: "PencilSimpleLine" },
       { label: "Automations", href: "/app/email/automations", module: "email", icon: "FlowArrow" },
+      { label: "Outbox", href: "/app/email/outbox", module: "email", icon: "Tray" },
     ],
   },
   {

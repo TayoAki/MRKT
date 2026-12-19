@@ -119,7 +119,7 @@ export function AreaChart({
       {labels && (
         <div className="relative ml-10 mt-2 h-4 text-[11px] text-[var(--o-ink-3)] tabular-nums">
           {labels.map((l, i) =>
-            i % axisEvery === 0 || i === labels.length - 1 ? (
+            (i % axisEvery === 0 && labels.length - 1 - i >= axisEvery / 2) || i === labels.length - 1 ? (
               <span
                 key={i}
                 className={cn("absolute whitespace-nowrap", i === 0 ? "" : i === labels.length - 1 ? "-translate-x-full" : "-translate-x-1/2")}
