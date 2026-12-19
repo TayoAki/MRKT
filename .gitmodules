@@ -1,0 +1,18 @@
+[submodule "crm-twenty"]
+	path = crm-twenty
+	url = https://github.com/twentyhq/twenty.git
+[submodule "email-mailcheap"]
+	path = email-mailcheap
+	url = https://github.com/marclou/mailcheap.git
+[submodule "website-ghost"]
+	path = website-ghost
+	url = https://github.com/TryGhost/Ghost.git
+[submodule "analytics-umami"]
+	path = analytics-umami
+	url = https://github.com/umami-software/umami.git
+[submodule "seo-openseo"]
+	path = seo-openseo
+	url = https://github.com/every-app/open-seo.git
+[submodule "social-postiz"]
+	path = social-postiz
+	url = https://github.com/gitroomhq/postiz-app.git
