@@ -49,15 +49,51 @@ export async function cancelJobs(dedupeKey: string): Promise<void> {
 
 export type JobHandler = (payload: Record<string, unknown>) => Promise<void>;
 
-const MAX_ATTEMPTS = 3;
+export const MAX_ATTEMPTS = 3;
+
+/**
+ * Job types that can take minutes (site crawls). They run alongside the queue instead of
+ * blocking it, so scheduled emails and social posts never wait behind an audit.
+ */
+const LONG_RUNNING = new Set(["seo.run_audit"]);
+
 let running = false;
+const inFlight = new Set<string>();
+
+type JobRow = typeof jobs.$inferSelect;
+
+/** Runs one claimed job and records the outcome (done, retry with backoff, or failed). */
+async function executeJob(job: JobRow, handlers: Record<string, JobHandler>): Promise<boolean> {
+  const db = await getDb();
+  const handler = handlers[job.type];
+  try {
+    if (!handler) throw new Error(`No handler for job type "${job.type}"`);
+    await handler(job.payload ?? {});
+    await db.update(jobs).set({ status: "done", lastError: null }).where(eq(jobs.id, job.id));
+    return true;
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    const retry = job.attempts + 1 < MAX_ATTEMPTS;
+    await db
+      .update(jobs)
+      .set({
+        status: retry ? "pending" : "failed",
+        lastError: message,
+        runAt: retry ? new Date(Date.now() + 60_000 * (job.attempts + 1)) : job.runAt,
+      })
+      .where(eq(jobs.id, job.id));
+    console.error(`[jobs] ${job.type} ${job.id} failed: ${message}`);
+    return false;
+  }
+}
 
 /** Runs every due job once. Safe to call concurrently (a module-level lock + atomic claim). */
-export async function runDueJobs(limit = 25): Promise<{ ran: number; failed: number }> {
-  if (running) return { ran: 0, failed: 0 };
+export async function runDueJobs(limit = 25): Promise<{ ran: number; failed: number; detached: number }> {
+  if (running) return { ran: 0, failed: 0, detached: 0 };
   running = true;
   let ran = 0;
   let failed = 0;
+  let detached = 0;
   try {
     const { HANDLERS } = await import("./registry");
     const db = await getDb();
@@ -68,35 +104,24 @@ export async function runDueJobs(limit = 25): Promise<{ ran: number; failed: num
       .orderBy(asc(jobs.runAt))
       .limit(limit);
     for (const job of due) {
+      if (inFlight.has(job.id)) continue;
       const claimed = await db
         .update(jobs)
         .set({ status: "running", attempts: job.attempts + 1 })
         .where(and(eq(jobs.id, job.id), eq(jobs.status, "pending")))
         .returning({ id: jobs.id });
       if (!claimed.length) continue;
-      const handler = HANDLERS[job.type];
-      try {
-        if (!handler) throw new Error(`No handler for job type "${job.type}"`);
-        await handler(job.payload ?? {});
-        await db.update(jobs).set({ status: "done", lastError: null }).where(eq(jobs.id, job.id));
-        ran += 1;
-      } catch (err) {
-        failed += 1;
-        const message = err instanceof Error ? err.message : String(err);
-        const retry = job.attempts + 1 < MAX_ATTEMPTS;
-        await db
-          .update(jobs)
-          .set({
-            status: retry ? "pending" : "failed",
-            lastError: message,
-            runAt: retry ? new Date(Date.now() + 60_000 * (job.attempts + 1)) : job.runAt,
-          })
-          .where(eq(jobs.id, job.id));
-        console.error(`[jobs] ${job.type} ${job.id} failed: ${message}`);
+      if (LONG_RUNNING.has(job.type)) {
+        inFlight.add(job.id);
+        detached += 1;
+        void executeJob(job, HANDLERS).finally(() => inFlight.delete(job.id));
+        continue;
       }
+      if (await executeJob(job, HANDLERS)) ran += 1;
+      else failed += 1;
     }
   } finally {
     running = false;
   }
-  return { ran, failed };
+  return { ran, failed, detached };
 }

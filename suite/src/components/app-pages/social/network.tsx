@@ -2,18 +2,18 @@
 
 import {
   Butterfly,
-  FacebookLogo,
   InstagramLogo,
   LinkedinLogo,
   MastodonLogo,
   ThreadsLogo,
+  WebhooksLogo,
   XLogo,
   YoutubeLogo,
   type Icon,
 } from "@phosphor-icons/react";
 import type { CSSProperties } from "react";
 import { cn } from "@/lib/cn";
-import { NETWORKS, type Channel, type Network } from "@/lib/mock/social";
+import { NETWORKS, type ChannelView, type Network } from "./config";
 
 /* Network brand glyphs (Phosphor, not official artwork — SITE_SPEC 10) and channel avatars. */
 
@@ -25,12 +25,12 @@ const GLYPHS: Record<Network, Icon> = {
   bluesky: Butterfly,
   youtube: YoutubeLogo,
   mastodon: MastodonLogo,
-  facebook: FacebookLogo,
+  webhook: WebhooksLogo,
 };
 
 export function NetworkGlyph({ network, size = 16, className }: { network: Network; size?: number; className?: string }) {
-  const G = GLYPHS[network];
-  return <G size={size} weight="fill" className={className} style={{ color: NETWORKS[network].color }} aria-hidden />;
+  const G = GLYPHS[network] ?? WebhooksLogo;
+  return <G size={size} weight="fill" className={className} style={{ color: NETWORKS[network]?.color }} aria-hidden />;
 }
 
 /** White rounded badge holding the network glyph, hung off an avatar corner. */
@@ -55,7 +55,7 @@ export function ChannelAvatar({
   className,
   style,
 }: {
-  channel: Channel;
+  channel: Pick<ChannelView, "initials" | "color" | "network">;
   size?: number;
   radius?: number;
   /** Badge size in px; omit for no badge. */
@@ -71,15 +71,23 @@ export function ChannelAvatar({
         className="grid size-full place-items-center font-semibold text-white select-none"
         style={{ background: channel.color, borderRadius: round ? 9999 : radius, fontSize: Math.max(7, Math.round(size * 0.36)) }}
       >
-        {channel.avatarInitials}
+        {channel.initials}
       </span>
-      {badge ? (
-        <NetworkBadge
-          network={channel.network}
-          size={badge}
-          className={round ? "-right-0.5 -bottom-0.5" : size <= 24 ? "-right-1 -bottom-1" : "-right-1 -bottom-1"}
-        />
-      ) : null}
+      {badge ? <NetworkBadge network={channel.network} size={badge} className={round ? "-right-0.5 -bottom-0.5" : "-right-1 -bottom-1"} /> : null}
     </span>
   );
 }
+
+/** Placeholder avatar for a post whose channel isn't loaded (should not happen; keeps cards safe). */
+export const UNKNOWN_CHANNEL: ChannelView = {
+  id: "",
+  name: "Unknown channel",
+  network: "webhook",
+  handle: null,
+  group: null,
+  status: "reconnect",
+  connected: false,
+  initials: "?",
+  color: "#9aa2ac",
+  limit: 5000,
+};

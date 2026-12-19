@@ -18,13 +18,18 @@ import {
   type Icon,
 } from "@phosphor-icons/react";
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent } from "react";
+import { useWorkspace } from "@/components/app/AppShell";
+import { TimeAgo } from "@/components/ui/TimeAgo";
 import { Avatar, Favicon } from "@/components/ui/parts";
 import { cn } from "@/lib/cn";
-import { formatDate, formatMoney, formatRelative } from "@/lib/format";
-import { COMPANIES, OWNERS, companyById, fullName, type Person } from "@/lib/mock/crm";
+import { dateLabel } from "@/lib/datetime";
+import { formatMoney, formatNumber } from "@/lib/format";
 import { CompanyChip, LinkPill, ModuleTag, StageTag, Stars } from "./fields";
-import { Checkbox, Menu, MenuItem, MenuLabel } from "./Menu";
+import { Checkbox, Menu, MenuItem, MenuLabel, MenuSep } from "./Menu";
+import { fullName, type PersonPatch, type PersonRow } from "./model";
 import { COLUMNS, STAGE_ORDER, usePeople, type ColKey, type Column } from "./people-store";
+
+type Person = PersonRow;
 
 const ICONS: Record<ColKey, Icon> = {
   name: TextAa,
@@ -51,28 +56,24 @@ const AGG_LABEL: Record<Agg, string> = {
   max: "Max",
 };
 
-function isEmpty(p: Person, key: ColKey): boolean {
-  if (key === "value") return !p.value;
-  if (key === "name") return !fullName(p).trim();
-  if (key === "lastTouch") return !p.lastTouch.at;
-  const v = p[key as keyof Person];
-  return v === "" || v === null || v === undefined;
-}
-
 function textValue(p: Person, key: ColKey): string {
-  if (key === "name") return fullName(p).trim();
+  if (key === "name") return fullName(p);
   if (key === "value") return p.value ? String(p.value) : "";
-  return String(p[key as keyof Person] ?? "");
+  if (key === "email") return p.email;
+  if (key === "jobTitle") return p.jobTitle;
+  return "";
 }
 
-function patchFor(key: ColKey, draft: string): Partial<Person> {
+function patchFor(key: ColKey, draft: string): PersonPatch {
   const v = draft.trim();
   if (key === "name") {
     const [first = "", ...rest] = v.split(/\s+/);
     return { firstName: first, lastName: rest.join(" ") };
   }
   if (key === "value") return { value: Math.max(0, Math.round(Number(v.replace(/[^0-9.]/g, "")) || 0)) };
-  return { [key]: v } as Partial<Person>;
+  if (key === "email") return { email: v };
+  if (key === "jobTitle") return { jobTitle: v };
+  return {};
 }
 
 const CELL = "relative h-8 border-r border-b border-[#f1f1f1] px-2 whitespace-nowrap";
@@ -83,8 +84,10 @@ const STICKY_SHADOW = "shadow-[4px_0_6px_-4px_rgba(0,0,0,0.12)]";
  * with arrow keys, in-place editing, select menus, sorting, row selection and per-column
  * "Calculate" aggregates.
  */
-export function PeopleTable({ onOpen }: { onOpen: (id: string) => void }) {
-  const { visible, hidden, selected, setSelected, sort, setSort, update, activeId, flashId, setFilters, setQuery, setView } = usePeople();
+export function PeopleTable({ onOpen, onImport }: { onOpen: (id: string) => void; onImport: () => void }) {
+  const { rows: visible, hidden, selected, setSelected, params, setSort, update, activeId, flashId, resetView, stats, total, workspaceTotal, setNew } = usePeople();
+  const sort = params.sort;
+  const { workspace } = useWorkspace();
   const cols = useMemo(() => COLUMNS.filter((c) => !hidden.includes(c.key)), [hidden]);
   const [rawFocus, setFocus] = useState<{ id: string; col: ColKey } | null>(null);
   const [rawDraft, setDraftState] = useState<string | null>(null);
@@ -131,7 +134,7 @@ export function PeopleTable({ onOpen }: { onOpen: (id: string) => void }) {
     if (!focus || d === null) return;
     setDraft(null);
     const p = person(focus.id);
-    if (p) update(p.id, focus.col, patchFor(focus.col, d));
+    if (p && d.trim() !== textValue(p, focus.col).trim()) update(p.id, patchFor(focus.col, d));
   };
 
   const activate = (id: string, col: Column) => {
@@ -190,7 +193,7 @@ export function PeopleTable({ onOpen }: { onOpen: (id: string) => void }) {
         break;
       case "Backspace":
       case "Delete":
-        if (col.kind === "text") update(p.id, col.key, patchFor(col.key, ""));
+        if (col.kind === "text" && textValue(p, col.key)) update(p.id, patchFor(col.key, ""));
         break;
       case "Escape":
         setFocus(null);
@@ -199,7 +202,7 @@ export function PeopleTable({ onOpen }: { onOpen: (id: string) => void }) {
       default:
         if (e.key.length === 1 && !e.metaKey && !e.ctrlKey && !e.altKey) {
           if (col.kind === "text") setDraft(e.key);
-          else if (col.kind === "score" && /[1-5]/.test(e.key)) update(p.id, "score", { score: Number(e.key) });
+          else if (col.kind === "score" && /[0-5]/.test(e.key)) update(p.id, { score: Number(e.key) });
         } else handled = false;
     }
     if (handled) {
@@ -211,31 +214,29 @@ export function PeopleTable({ onOpen }: { onOpen: (id: string) => void }) {
   const allChecked = visible.length > 0 && visible.every((p) => selected.has(p.id));
   const someChecked = !allChecked && visible.some((p) => selected.has(p.id));
 
+  /** Aggregates come from the server and cover the whole view, not only this page. */
   const aggregate = (key: ColKey, agg: Agg): string => {
-    const n = visible.length;
-    const nums = visible.map((p) => (key === "score" ? p.score : p.value));
+    const n = stats.count;
+    const empty = stats.empty[key] ?? 0;
+    const money = (v: number) => (key === "value" ? formatMoney(v) : agg === "avg" ? v.toFixed(1) : formatNumber(v));
+    const numeric = key === "score" ? stats.score : stats.value;
     switch (agg) {
       case "count":
-        return String(n);
+        return formatNumber(n);
       case "empty":
-        return String(visible.filter((p) => isEmpty(p, key)).length);
+        return formatNumber(empty);
       case "notEmpty":
-        return String(visible.filter((p) => !isEmpty(p, key)).length);
+        return formatNumber(n - empty);
       case "percentEmpty":
-        return n ? `${Math.round((visible.filter((p) => isEmpty(p, key)).length / n) * 100)}%` : "0%";
-      case "sum": {
-        const s = nums.reduce((a, b) => a + b, 0);
-        return key === "value" ? formatMoney(s) : String(s);
-      }
-      case "avg": {
-        const a = n ? nums.reduce((x, y) => x + y, 0) / n : 0;
-        return key === "value" ? formatMoney(a) : a.toFixed(1);
-      }
+        return n ? `${Math.round((empty / n) * 100)}%` : "0%";
+      case "sum":
+        return money(numeric.sum);
+      case "avg":
+        return money(numeric.avg);
       case "min":
-      case "max": {
-        const v = n ? Math[agg](...nums) : 0;
-        return key === "value" ? formatMoney(v) : String(v);
-      }
+        return money(numeric.min);
+      case "max":
+        return money(numeric.max);
     }
   };
 
@@ -316,7 +317,6 @@ export function PeopleTable({ onOpen }: { onOpen: (id: string) => void }) {
               const isSel = selected.has(p.id);
               const isActive = activeId === p.id;
               const rowBg = isSel || isActive ? "bg-[#f7f9ff]" : "bg-white group-hover/row:bg-[#fcfcfc]";
-              const company = companyById(p.companyId);
               return (
                 <tr key={p.id} className="group/row h-8" aria-rowindex={ri + 1} aria-selected={isSel}>
                   <td className={cn("sticky left-0 z-[1] border-b border-[#f1f1f1] p-0", rowBg)}>
@@ -346,7 +346,7 @@ export function PeopleTable({ onOpen }: { onOpen: (id: string) => void }) {
                         )}
                       >
                         <div className="flex h-8 min-w-0 items-center">
-                          <CellView person={p} col={c.key} companyName={company.name} onOpen={onOpen} onScore={(n) => update(p.id, "score", { score: n })} />
+                          <CellView person={p} col={c.key} tz={workspace.timezone} onOpen={onOpen} onScore={(n) => update(p.id, { score: n })} />
                         </div>
                         {focused && !editingHere && <span aria-hidden className="pointer-events-none absolute inset-0 z-[1] rounded outline outline-1 -outline-offset-1 outline-[#8da4ef]" />}
                         {editingHere && (
@@ -392,19 +392,32 @@ export function PeopleTable({ onOpen }: { onOpen: (id: string) => void }) {
               <tr>
                 <td colSpan={cols.length + 3} className="h-40 border-b border-[#f1f1f1] bg-white">
                   <div className="sticky left-0 w-[min(100%,480px)] px-5">
-                    <p className="text-[13px] font-semibold text-[var(--o-ink)]">No people in this view</p>
-                    <p className="mt-1 text-[13px] text-[var(--o-ink-2)]">Try another view, or clear the search and filters.</p>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setFilters({ stages: [], owners: [] });
-                        setQuery("");
-                        setView("all");
-                      }}
-                      className="mt-3 h-7 rounded-[8px] bg-[var(--o-raised)] px-2.5 text-[0.8rem] font-medium shadow-[var(--sh-o-raised)] hover:bg-white"
-                    >
-                      Show all people
-                    </button>
+                    {workspaceTotal === 0 ? (
+                      <>
+                        <p className="text-[13px] font-semibold text-[var(--o-ink)]">No people yet</p>
+                        <p className="mt-1 text-[13px] text-[var(--o-ink-2)]">Add your first contact, or import a CSV export from another tool.</p>
+                        <div className="mt-3 flex gap-2">
+                          <button type="button" onClick={() => setNew(true)} className="h-7 rounded-[8px] bg-[#171717] px-2.5 text-[0.8rem] font-medium text-white hover:bg-[#171717]/85">
+                            New person
+                          </button>
+                          <button type="button" onClick={onImport} className="h-7 rounded-[8px] bg-[var(--o-raised)] px-2.5 text-[0.8rem] font-medium shadow-[var(--sh-o-raised)] hover:bg-white">
+                            Import CSV
+                          </button>
+                        </div>
+                      </>
+                    ) : (
+                      <>
+                        <p className="text-[13px] font-semibold text-[var(--o-ink)]">No people in this view</p>
+                        <p className="mt-1 text-[13px] text-[var(--o-ink-2)]">Try another view, or clear the search and filters.</p>
+                        <button
+                          type="button"
+                          onClick={() => resetView()}
+                          className="mt-3 h-7 rounded-[8px] bg-[var(--o-raised)] px-2.5 text-[0.8rem] font-medium shadow-[var(--sh-o-raised)] hover:bg-white"
+                        >
+                          Show all people
+                        </button>
+                      </>
+                    )}
                   </div>
                 </td>
               </tr>
@@ -426,7 +439,7 @@ export function PeopleTable({ onOpen }: { onOpen: (id: string) => void }) {
                   >
                     {c.key === "name" ? (
                       <span className="flex h-8 items-center px-2 tabular-nums">
-                        {visible.length} {visible.length === 1 ? "person" : "people"}
+                        {formatNumber(total)} {total === 1 ? "person" : "people"}
                       </span>
                     ) : (
                       <button
@@ -465,7 +478,7 @@ export function PeopleTable({ onOpen }: { onOpen: (id: string) => void }) {
             refocus();
           }}
           onPick={(patch) => {
-            update(menu.id, menu.col, patch);
+            update(menu.id, patch);
             setMenu(null);
             refocus();
           }}
@@ -497,22 +510,22 @@ export function PeopleTable({ onOpen }: { onOpen: (id: string) => void }) {
 function CellView({
   person: p,
   col,
-  companyName,
+  tz,
   onOpen,
   onScore,
 }: {
   person: Person;
   col: ColKey;
-  companyName: string;
+  tz: string;
   onOpen: (id: string) => void;
   onScore: (n: number) => void;
 }) {
   switch (col) {
     case "name": {
-      const name = fullName(p).trim();
+      const name = fullName(p);
       return (
         <>
-          <Avatar name={name || "?"} size={14} />
+          <Avatar name={name || p.email || "?"} size={14} />
           <span className={cn("ml-1.5 min-w-0 flex-1 truncate font-medium", !name && "font-normal text-[#b3b3b3]")}>{name || "Untitled"}</span>
           <button
             type="button"
@@ -531,7 +544,7 @@ function CellView({
     case "email":
       return p.email ? <LinkPill>{p.email}</LinkPill> : null;
     case "company":
-      return <CompanyChip company={companyById(p.companyId)} />;
+      return p.company ? <CompanyChip company={p.company} /> : null;
     case "jobTitle":
       return <span className="truncate">{p.jobTitle}</span>;
     case "stage":
@@ -539,23 +552,23 @@ function CellView({
     case "value":
       return <span className="w-full truncate text-right tabular-nums">{p.value ? formatMoney(p.value) : ""}</span>;
     case "lastTouch":
-      return (
-        <span className="flex min-w-0 items-center gap-1.5" title={`${p.lastTouch.label} · ${companyName}`}>
+      return p.lastTouch ? (
+        <span className="flex min-w-0 items-center gap-1.5" title={p.lastTouch.label}>
           <ModuleTag module={p.lastTouch.module} className="shrink-0" />
-          <span className="truncate text-[#666]">{formatRelative(p.lastTouch.at)}</span>
+          <TimeAgo date={p.lastTouch.at} className="truncate text-[#666]" />
         </span>
-      );
+      ) : null;
     case "score":
       return <Stars value={p.score} onPick={onScore} />;
     case "owner":
-      return (
+      return p.owner ? (
         <span className="flex min-w-0 items-center gap-1.5">
           <Avatar name={p.owner} size={16} />
           <span className="truncate">{p.owner.split(" ")[0]}</span>
         </span>
-      );
+      ) : null;
     case "addedAt":
-      return <span className="truncate text-[#666] tabular-nums">{formatDate(p.addedAt)}</span>;
+      return <span className="truncate text-[#666] tabular-nums">{dateLabel(p.createdAt, tz)}</span>;
   }
 }
 
@@ -568,10 +581,14 @@ function SelectMenu({
   menu: { col: ColKey; anchor: HTMLElement };
   person: Person | undefined;
   onClose: () => void;
-  onPick: (patch: Partial<Person>) => void;
+  onPick: (patch: PersonPatch) => void;
 }) {
+  const { owners, companies } = usePeople();
+  const [filter, setFilter] = useState("");
   if (!p) return null;
-  const width = Math.max(menu.anchor.offsetWidth, 200);
+  const width = Math.max(menu.anchor.offsetWidth, 220);
+  const q = filter.trim().toLowerCase();
+  const shownCompanies = q ? companies.filter((c) => c.name.toLowerCase().includes(q)) : companies;
   return (
     <Menu anchor={menu.anchor} onClose={onClose} width={width} label={menu.col}>
       {menu.col === "stage" &&
@@ -580,22 +597,53 @@ function SelectMenu({
             <StageTag stage={s} />
           </MenuItem>
         ))}
-      {menu.col === "owner" &&
-        OWNERS.map((o) => (
-          <MenuItem key={o} checked={p.owner === o} icon={<Avatar name={o} size={16} />} onSelect={() => onPick({ owner: o })}>
-            {o}
-          </MenuItem>
-        ))}
-      {menu.col === "company" && (
-        <div className="max-h-[280px] overflow-y-auto" style={{ scrollbarWidth: "thin" } as CSSProperties}>
-          {COMPANIES.map((c) => (
-            <MenuItem key={c.id} checked={p.companyId === c.id} icon={<Favicon domain={c.domain} size={14} />} onSelect={() => onPick({ companyId: c.id })}>
-              {c.name}
+      {menu.col === "owner" && (
+        <>
+          {owners.map((o) => (
+            <MenuItem key={o} checked={p.owner === o} icon={<Avatar name={o} size={16} />} onSelect={() => onPick({ owner: o })}>
+              {o}
             </MenuItem>
           ))}
-        </div>
+          {p.owner && (
+            <>
+              <MenuSep />
+              <MenuItem onSelect={() => onPick({ owner: "" })}>No owner</MenuItem>
+            </>
+          )}
+        </>
+      )}
+      {menu.col === "company" && (
+        <>
+          {companies.length > 6 && (
+            <input
+              autoFocus
+              value={filter}
+              onChange={(e) => setFilter(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && shownCompanies[0]) onPick({ companyId: shownCompanies[0].id });
+                if (e.key !== "Escape" && e.key !== "ArrowDown" && e.key !== "ArrowUp") e.stopPropagation();
+              }}
+              placeholder="Find a company"
+              aria-label="Find a company"
+              className="mb-1 h-8 w-full rounded-[9px] bg-white/70 px-2 text-[13px] outline-none shadow-[inset_0_0_0_1px_var(--o-line-2)] placeholder:text-[var(--o-ink-4)]"
+            />
+          )}
+          <div className="max-h-[280px] overflow-y-auto" style={{ scrollbarWidth: "thin" } as CSSProperties}>
+            {shownCompanies.map((c) => (
+              <MenuItem key={c.id} checked={p.companyId === c.id} icon={<Favicon domain={c.domain || c.name} size={14} />} onSelect={() => onPick({ companyId: c.id })}>
+                {c.name}
+              </MenuItem>
+            ))}
+            {shownCompanies.length === 0 && <p className="px-2 py-1.5 text-[13px] text-[var(--o-ink-3)]">No matching company</p>}
+          </div>
+          {p.companyId && (
+            <>
+              <MenuSep />
+              <MenuItem onSelect={() => onPick({ companyId: null })}>No company</MenuItem>
+            </>
+          )}
+        </>
       )}
     </Menu>
   );
 }
-

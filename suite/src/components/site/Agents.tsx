@@ -59,7 +59,7 @@ export function Agents() {
           <SectionLabel>AI agents</SectionLabel>
           <h2 className={SECTION_H2}>Your AI agent can run it too.</h2>
           <p className="mt-5 text-[17px] leading-8 text-muted-foreground">
-            Every action in MRKT is available through the API and an MCP server. Ask your agent for a report, a campaign
+            Contacts, deals, campaigns, posts, social scheduling and analytics are available through the REST API and an MCP server. Ask your agent for a report, a campaign
             draft or a week of posts.
           </p>
           <ul className="mt-8 grid grid-cols-[max-content_1fr] gap-x-4 gap-y-3">

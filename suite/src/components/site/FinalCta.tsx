@@ -13,7 +13,7 @@ import { CONTAINER } from "./SectionLabel";
 const FAQ = [
   {
     q: "Can I self-host MRKT?",
-    a: "Yes. One Docker Compose file runs every module and a Postgres database. The hosted version runs the same code, so you can move between them.",
+    a: "Yes. One Docker Compose file runs every module and its SQLite database. Point it at a hosted libSQL database instead if you prefer.",
   },
   {
     q: "Do I have to use all six modules?",
@@ -33,7 +33,7 @@ const FAQ = [
   },
   {
     q: "Does it work with AI agents?",
-    a: "Yes. Every action in the app is available through the REST API and an MCP server, so an agent can draft, schedule and report for you.",
+    a: "Yes. Contacts, deals, campaigns, posts, social scheduling and analytics are available through the REST API and an MCP server, so an agent can draft, schedule and report for you.",
   },
 ];
 

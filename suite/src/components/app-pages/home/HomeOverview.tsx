@@ -1,36 +1,19 @@
 "use client";
 
 import { Plus } from "@phosphor-icons/react";
-import { useMemo, useState, type ReactNode } from "react";
-import { PageHead, Panel, PanelHead } from "@/components/app/Panel";
-import { MetricStrip, type StripCell } from "@/components/app/MetricStrip";
+import { useRouter } from "next/navigation";
+import { useOptimistic, useTransition, type ReactNode } from "react";
 import { useCommandMenu } from "@/components/app/CommandMenu";
+import { MetricStrip, type StripCell } from "@/components/app/MetricStrip";
+import { PageHead, Panel, PanelHead } from "@/components/app/Panel";
 import { AreaChart, AreaLegend } from "@/components/charts/AreaChart";
 import { Button } from "@/components/ui/Button";
 import { ModuleIcon } from "@/components/ui/ModuleIcon";
 import { Seg } from "@/components/ui/Seg";
-import { formatCompact, formatNumber, MONTHS } from "@/lib/format";
-import { getWindow, previousWindow, sumBuckets, percentChange } from "@/lib/mock/analytics";
-import { AUDIENCE_DAILY, AUDIENCE_TOTAL } from "@/lib/mock/crm";
-import { NOW } from "@/lib/mock/now";
+import { cn } from "@/lib/cn";
+import { formatCompact, formatMoney, formatNumber, formatPercent } from "@/lib/format";
 import type { ModuleId } from "@/lib/modules";
-
-type Range = "7" | "30" | "90";
-
-const RANGES: Array<{ value: Range; label: string }> = [
-  { value: "7", label: "7 days" },
-  { value: "30", label: "30 days" },
-  { value: "90", label: "90 days" },
-];
-
-/** Cross-module numbers per range. Visitors come from the analytics series; the rest are snapshot mocks. */
-const OTHER: Record<Range, { contacts: [number, number]; openRate: [string, number]; pipeline: number; keywords: number }> = {
-  "7": { contacts: [302, 11], openRate: ["53.0%", 1.2], pipeline: 3, keywords: 2 },
-  "30": { contacts: [1284, 18], openRate: ["52.4%", 3.1], pipeline: 9, keywords: 6 },
-  "90": { contacts: [3652, 24], openRate: ["51.8%", 4.6], pipeline: 21, keywords: 14 },
-};
-
-const PRESET = { "7": "7day", "30": "30day", "90": "90day" } as const;
+import { HOME_RANGES, type HomeData, type HomeMetric, type HomeRange } from "./types";
 
 function label(module: ModuleId, text: string) {
   return (
@@ -41,48 +24,55 @@ function label(module: ModuleId, text: string) {
   );
 }
 
-function dayLabels(n: number): string[] {
-  return Array.from({ length: n }, (_, k) => {
-    const d = new Date(NOW.getFullYear(), NOW.getMonth(), NOW.getDate() - (n - 1 - k));
-    return `${MONTHS[d.getMonth()]} ${d.getDate()}`;
-  });
-}
+const CELLS: Record<HomeMetric["key"], { module: ModuleId; label: string; href: string; format: (v: number) => string }> = {
+  visitors: { module: "analytics", label: "Visitors", href: "/app/analytics", format: formatCompact },
+  contacts: { module: "crm", label: "New contacts", href: "/app/crm", format: formatNumber },
+  open: { module: "email", label: "Email open rate", href: "/app/email", format: (v) => formatPercent(v) },
+  pipeline: { module: "crm", label: "Pipeline", href: "/app/crm/pipeline", format: (v) => formatMoney(v, { compact: true }) },
+  keywords: { module: "seo", label: "Top-10 keywords", href: "/app/seo", format: formatNumber },
+};
 
 /**
  * Home top half (SITE_SPEC 7.1): greeting + range control, the cross-module metric strip and
- * the audience growth chart. `aside` is the server-rendered "Today" panel.
+ * the audience growth chart. The range lives in the URL (`?range=7`) and is server-rendered.
  */
-export function HomeOverview({ aside }: { aside: ReactNode }) {
-  const [range, setRange] = useState<Range>("30");
+export function HomeOverview({ data, aside }: { data: HomeData; aside: ReactNode }) {
+  const router = useRouter();
   const { open } = useCommandMenu();
+  const [loading, start] = useTransition();
+  const [range, setRange] = useOptimistic<HomeRange, HomeRange>(data.range, (_, next) => next);
 
-  const data = useMemo(() => {
-    const n = Number(range);
-    const w = getWindow(PRESET[range]);
-    const cur = sumBuckets(w.buckets).visitors;
-    const prev = sumBuckets(previousWindow(w)!.buckets).visitors;
-    const o = OTHER[range];
-    const cells: StripCell[] = [
-      { key: "visitors", label: label("analytics", "Visitors"), value: formatCompact(cur), delta: percentChange(cur, prev) ?? 0, href: "/app/analytics" },
-      { key: "contacts", label: label("crm", "New contacts"), value: formatNumber(o.contacts[0]), delta: o.contacts[1], href: "/app/crm" },
-      { key: "open", label: label("email", "Email open rate"), value: o.openRate[0], delta: o.openRate[1], href: "/app/email" },
-      { key: "pipeline", label: label("crm", "Pipeline"), value: "$412K", delta: o.pipeline, href: "/app/crm/pipeline" },
-      { key: "keywords", label: label("seo", "Top-10 keywords"), value: "38", delta: o.keywords, deltaSuffix: "", href: "/app/seo" },
-    ];
-    const series = AUDIENCE_DAILY.slice(-n);
-    const previous = AUDIENCE_DAILY.slice(-2 * n, -n);
-    const added = series.reduce((s, v) => s + v, 0);
-    return { n, cells, series, previous, added, labels: dayLabels(n) };
-  }, [range]);
+  const pick = (r: HomeRange) =>
+    start(() => {
+      setRange(r);
+      router.replace(r === 30 ? "/app" : `/app?range=${r}`, { scroll: false });
+    });
+
+  const cells: StripCell[] = data.metrics.map((m) => {
+    const c = CELLS[m.key];
+    return {
+      key: m.key,
+      label: label(c.module, c.label),
+      value: m.value === null ? "—" : c.format(m.value),
+      delta: m.delta,
+      deltaSuffix: m.deltaSuffix,
+      href: c.href,
+    };
+  });
 
   return (
     <>
       <PageHead
-        title="Good morning, Ana"
-        description={`Here's what happened across Northwind Studio in the last ${data.n} days.`}
+        title={`${data.greeting}, ${data.firstName}`}
+        description={`Here's what happened across ${data.workspaceName} in the last ${range} days.`}
         actions={
           <>
-            <Seg options={RANGES} value={range} onChange={setRange} ariaLabel="Date range" />
+            <Seg<string>
+              options={HOME_RANGES.map((r) => ({ value: String(r), label: `${r} days` }))}
+              value={String(range)}
+              onChange={(v) => pick(Number(v) as HomeRange)}
+              ariaLabel="Date range"
+            />
             <Button variant="ink" size="app" onClick={() => open("create")}>
               <Plus weight="bold" />
               New
@@ -91,34 +81,37 @@ export function HomeOverview({ aside }: { aside: ReactNode }) {
         }
       />
 
-      <MetricStrip cells={data.cells} />
+      <div className={cn("transition-opacity duration-150", loading && "opacity-60")}>
+        <MetricStrip cells={cells} />
 
-      <div className="mt-4 grid gap-4 xl:grid-cols-[minmax(0,1fr)_380px]">
-        <Panel className="min-w-0">
-          <PanelHead title="Audience growth">
-            <div className="hidden sm:block">
-              <AreaLegend className="[&>span:first-child>span]:bg-analytics" />
+        <div className="mt-4 grid gap-4 xl:grid-cols-[minmax(0,1fr)_380px]">
+          <Panel className="min-w-0">
+            <PanelHead title="Audience growth">
+              <div className="hidden sm:block">
+                <AreaLegend className="[&>span:first-child>span]:bg-analytics" current="New subscribers" />
+              </div>
+            </PanelHead>
+            <div className="p-5">
+              <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+                <span className="text-[32px] font-semibold tracking-tight text-[var(--o-ink)] tabular-nums">{formatNumber(data.audience.total)}</span>
+                <span className="text-[13px] text-[var(--o-ink-3)]">subscribers</span>
+                <span className={cn("text-[13px] tabular-nums", data.audience.added ? "text-[#23794a]" : "text-[var(--o-ink-3)]")}>
+                  +{formatNumber(data.audience.added)} in {data.range} days
+                </span>
+              </div>
+              <AreaChart
+                key={data.range}
+                className="mt-4 text-analytics"
+                data={data.audience.series}
+                previous={data.audience.previous}
+                labels={data.audience.labels}
+                seriesLabel="New subscribers"
+                previousLabel="Previous period"
+              />
             </div>
-          </PanelHead>
-          <div className="p-5">
-            <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
-              <span className="text-[32px] font-semibold tracking-tight text-[var(--o-ink)] tabular-nums">{formatNumber(AUDIENCE_TOTAL)}</span>
-              <span className="text-[13px] text-[#23794a] tabular-nums">
-                +{formatNumber(data.added)} in {data.n} days
-              </span>
-            </div>
-            <AreaChart
-              key={range}
-              className="mt-4 text-analytics"
-              data={data.series}
-              previous={data.previous}
-              labels={data.labels}
-              seriesLabel="New this period"
-              previousLabel="Previous period"
-            />
-          </div>
-        </Panel>
-        {aside}
+          </Panel>
+          {aside}
+        </div>
       </div>
     </>
   );

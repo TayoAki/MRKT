@@ -1,7 +1,7 @@
 import "server-only";
 import { createHash, randomInt } from "node:crypto";
 import { eq } from "drizzle-orm";
-import type { z } from "zod";
+import { z } from "zod";
 import { getDb } from "@/db";
 import { apiKeys } from "@/db/schema";
 import { PlatformError } from "./errors";
@@ -34,6 +34,11 @@ export function generateApiKey(): { key: string; prefix: string; keyHash: string
 }
 
 export type ApiPrincipal = { keyId: string; keyName: string; createdBy: string | null };
+
+/** The actor recorded on timeline entries for requests made with this key. */
+export function actorOf(auth: ApiPrincipal, via: "api" | "mcp") {
+  return { name: auth.keyName, via, userId: auth.createdBy };
+}
 
 /** Authenticates `Authorization: Bearer <api key>` and records the key's last use. */
 export async function authenticate(request: Request): Promise<ApiPrincipal> {
@@ -91,12 +96,12 @@ export function describeIssues(error: z.ZodError): { message: string; details: A
   return { message, details };
 }
 
-/** Validates any value against a schema, throwing a 422 PlatformError. */
-export function validate<S extends z.ZodType>(schema: S, value: unknown): z.output<S> {
+/** Validates any value against a schema, throwing a PlatformError (422 for bodies, 400 for query strings). */
+export function validate<S extends z.ZodType>(schema: S, value: unknown, as: "body" | "query" = "body"): z.output<S> {
   const parsed = schema.safeParse(value);
   if (!parsed.success) {
     const { message, details } = describeIssues(parsed.error);
-    throw new PlatformError(422, "validation_error", message, details);
+    throw as === "query" ? new PlatformError(400, "invalid_parameter", message, details) : new PlatformError(422, "validation_error", message, details);
   }
   return parsed.data;
 }
@@ -136,6 +141,15 @@ export function readQuery<S extends z.ZodType>(url: URL, schema: S): z.output<S>
 /* ------------------------------------------------------------------ */
 
 export type PageParams = { limit: number; offset: number };
+
+/** `?limit` (1-200, default 50) and `?offset` (default 0) query parameters. */
+export const pageQuery = {
+  limit: z.coerce.number().int().min(1).max(200).default(50),
+  offset: z.coerce.number().int().min(0).max(1_000_000).default(0),
+};
+
+/** A "true"/"false" query parameter. */
+export const boolQuery = z.enum(["true", "false"]).transform((v) => v === "true");
 
 export function paginated<T>(data: T[], total: number, { limit, offset }: PageParams) {
   const hasMore = offset + data.length < total;

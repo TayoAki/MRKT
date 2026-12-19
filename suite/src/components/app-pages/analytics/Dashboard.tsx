@@ -5,15 +5,15 @@ import {
   AppleLogo,
   ArrowSquareIn,
   Browser,
+  ChartBar,
+  Code,
   Compass,
   CurrencyDollar,
   Desktop,
   DeviceMobile,
   DeviceTablet,
   EnvelopeSimple,
-  Eye,
   GoogleChromeLogo,
-  Lightning,
   LinkSimple,
   LinuxLogo,
   MagnifyingGlass,
@@ -22,38 +22,44 @@ import {
   WindowsLogo,
   type Icon,
 } from "@phosphor-icons/react";
-import { useMemo, useState, type CSSProperties, type ReactNode } from "react";
-import { PageHead, Panel, PanelHead } from "@/components/app/Panel";
+import { useState, type CSSProperties, type ReactNode } from "react";
+import { EmptyState, PageHead, Panel, PanelHead } from "@/components/app/Panel";
 import { MetricStrip, type StripCell } from "@/components/app/MetricStrip";
 import { useToast } from "@/components/app/Toast";
 import { AreaChart, AreaLegend } from "@/components/charts/AreaChart";
 import { OverlapBars } from "@/components/charts/OverlapBars";
 import { ShareTable, type ShareRow } from "@/components/charts/ShareTable";
+import { Button } from "@/components/ui/Button";
 import { Favicon } from "@/components/ui/parts";
 import { Seg } from "@/components/ui/Seg";
 import { cn } from "@/lib/cn";
-import { formatCompact, formatDuration, formatNumber, formatPercent } from "@/lib/format";
-import {
-  DATE_PRESETS,
-  PANELS,
-  TABLES,
-  WEEKDAY_LABELS,
-  applyFilters,
-  deriveMetrics,
-  getWindow,
-  goalConversions,
-  heatmap,
-  percentChange,
-  previousWindow,
-  sumBuckets,
-  tableRows,
-  type Bucket,
-  type MetricKey,
-} from "@/lib/mock/analytics";
+import { formatCompact, formatDuration, formatNumber } from "@/lib/format";
 import { MODULES } from "@/lib/modules";
 import { useDashboard } from "./analytics-state";
+import { DATE_PRESETS, DIMENSIONS, PANELS, WEEKDAY_LABELS, stateSig, type DimensionId } from "./config";
+import { Goals } from "./Goals";
+import { drillDown, getPeriod } from "./periods";
+import type { Totals } from "./types";
 
 const TONE = MODULES.analytics.tone;
+
+/** Display metrics derived from totals. */
+function deriveMetrics(t: Totals) {
+  return {
+    visitors: t.visitors,
+    visits: t.visits,
+    views: t.views,
+    bounceRate: t.visits ? t.bounces / t.visits : 0,
+    duration: t.visits ? t.totaltime / t.visits : 0,
+  };
+}
+type MetricKey = keyof ReturnType<typeof deriveMetrics>;
+
+/** Relative change in percent, rounded; null when there is nothing to compare against. */
+function percentChange(cur: number, prev: number): number | null {
+  if (!prev) return null;
+  return Math.round(((cur - prev) / prev) * 100);
+}
 
 const METRICS: Array<{ key: MetricKey; label: string; format: (v: number) => string; invert?: boolean }> = [
   { key: "visitors", label: "Visitors", format: formatCompact },
@@ -64,7 +70,7 @@ const METRICS: Array<{ key: MetricKey; label: string; format: (v: number) => str
 ];
 
 /** Per-bucket value of a metric, as plotted (bounce in %, duration in seconds). */
-function bucketValue(b: Bucket, key: MetricKey): number {
+function bucketValue(b: Totals, key: MetricKey): number {
   const m = deriveMetrics(b);
   if (key === "bounceRate") return Math.round(m.bounceRate * 100);
   if (key === "duration") return Math.round(m.duration);
@@ -73,112 +79,126 @@ function bucketValue(b: Bucket, key: MetricKey): number {
 
 /** Umami overview (SITE_SPEC 7.9): metric strip, traffic chart, breakdown tables, heatmap, goals. */
 export function Dashboard() {
-  const { state, addFilter } = useDashboard();
+  const { state, data, pending, update, addFilter, setInstallOpen } = useDashboard();
   const { toast } = useToast();
   const [metric, setMetric] = useState<MetricKey>("visitors");
   const [mode, setMode] = useState<"bar" | "line">("bar");
   const [picked, setPicked] = useState<{ sig: string; index: number } | null>(null);
 
-  const data = useMemo(() => {
-    const w = getWindow(state.date, state.offset);
-    const buckets = applyFilters(w.buckets, state.filters);
-    const pw = previousWindow(w);
-    const prevBuckets = pw ? applyFilters(pw.buckets, state.filters) : null;
-    const cur = deriveMetrics(sumBuckets(buckets));
-    const prev = prevBuckets ? deriveMetrics(sumBuckets(prevBuckets)) : null;
-    const windowKey = `${state.date}:${state.offset}`;
-    const sig = `${windowKey}|${state.filters.map((f) => `${f.table}=${f.value}`).join("&")}`;
-    return { w, buckets, prevBuckets, cur, prev, windowKey, sig };
-  }, [state]);
-
-  const compare = state.compare === "prev" && !!data.prev;
+  const cur = deriveMetrics(data.totals);
+  const prev = data.prevTotals ? deriveMetrics(data.prevTotals) : null;
+  const compare = state.compare === "prev" && !!prev;
   const cells: StripCell[] = METRICS.map((m) => {
-    const delta = compare ? percentChange(data.cur[m.key], data.prev![m.key]) : null;
-    return { key: m.key, label: m.label, value: m.format(data.cur[m.key]), delta: delta ?? undefined, invert: m.invert };
+    const delta = compare ? percentChange(cur[m.key], prev![m.key]) : null;
+    return { key: m.key, label: m.label, value: m.format(cur[m.key]), delta: delta ?? undefined, invert: m.invert };
   });
 
   const presetLabel = DATE_PRESETS.find((p) => p.value === state.date)!.label;
+  // The window label follows the (optimistic) URL state right away; numbers follow when the server answers.
+  const rangeLabel = stateSig(state) === data.sig ? data.rangeLabel : getPeriod(state.date, state.offset, data.now, data.tz, data.firstAt).rangeLabel;
   const highlight = picked?.sig === `${data.sig}|${metric}` ? picked.index : null;
   const sel = METRICS.find((m) => m.key === metric)!;
 
   // Bar mode: Visitors/Visits sit in front of Views (Umami); other metrics in front of the previous period.
   const backIsViews = metric === "visitors" || metric === "visits";
-  const bars = data.buckets.map((b, i) => ({
+  const bars = data.series.map((b, i) => ({
     label: b.label,
     front: bucketValue(b, metric),
-    back: backIsViews ? b.views : data.prevBuckets?.[i] ? bucketValue(data.prevBuckets[i], metric) : 0,
+    back: backIsViews ? b.views : data.previous?.[i] ? bucketValue(data.previous[i], metric) : 0,
   }));
 
   return (
     <>
       <PageHead title="Analytics" description="Cookie-free and GDPR-friendly. Identified visitors link to their CRM record." />
 
-      <MetricStrip cells={cells} selected={metric} onSelect={(k) => setMetric(k as MetricKey)} />
+      {data.firstAt === null && (
+        <Panel className="mb-4">
+          <EmptyState
+            icon={<ChartBar />}
+            title="No page views yet"
+            action={
+              <Button variant="ink" size="app" onClick={() => setInstallOpen(true)}>
+                <Code />
+                Install tracking
+              </Button>
+            }
+          >
+            Add the tracking snippet to your site and visitors show up here within seconds. No cookies, no banner.
+          </EmptyState>
+        </Panel>
+      )}
 
-      <Panel className="mt-4 min-h-[460px] p-6 max-sm:px-3">
-        <div className="mb-4 flex items-center gap-3">
-          <p className="min-w-0 truncate text-[13px] text-[var(--o-ink-3)]">
-            <span className="font-medium text-[var(--o-ink)]">{sel.label}</span> · {state.offset === 0 ? presetLabel : data.w.rangeLabel}
-            {state.filters.length > 0 && ` · ${state.filters.length} filter${state.filters.length > 1 ? "s" : ""}`}
-          </p>
-          <Seg<"bar" | "line">
-            options={[
-              { value: "bar", label: "Bar" },
-              { value: "line", label: "Line" },
-            ]}
-            value={mode}
-            onChange={setMode}
-            ariaLabel="Chart type"
-            className="ml-auto shrink-0"
-          />
-        </div>
-        {mode === "bar" ? (
-          <OverlapBars
-            key={`${data.sig}|${metric}`}
-            data={bars}
-            color={TONE}
-            frontLabel={sel.label}
-            backLabel={backIsViews ? "Views" : "Previous period"}
-            highlight={highlight}
-            onBarClick={(i) => {
-              const b = data.buckets[i];
-              setPicked({ sig: `${data.sig}|${metric}`, index: i });
-              toast(`Showing ${data.w.unit === "day" ? b.label : b.title}`);
-            }}
-          />
-        ) : (
-          <div className="text-analytics">
-            <AreaChart
-              key={`${data.sig}|${metric}|line`}
-              data={data.buckets.map((b) => bucketValue(b, metric))}
-              previous={compare && data.prevBuckets ? data.prevBuckets.map((b) => bucketValue(b, metric)) : undefined}
-              labels={data.buckets.map((b) => b.label)}
-              heightClass="h-[320px]"
-              format={(v) => (metric === "bounceRate" ? `${v}%` : metric === "duration" ? formatDuration(v) : formatNumber(v))}
-              seriesLabel={sel.label}
+      <div aria-busy={pending} data-compute-ms={data.computeMs} className={cn("transition-opacity duration-200", pending ? "opacity-60 delay-150" : "opacity-100")}>
+        <MetricStrip cells={cells} selected={metric} onSelect={(k) => setMetric(k as MetricKey)} />
+
+        <Panel className="mt-4 min-h-[460px] p-6 max-sm:px-3">
+          <div className="mb-4 flex items-center gap-3">
+            <p className="min-w-0 truncate text-[13px] text-[var(--o-ink-3)]">
+              <span className="font-medium text-[var(--o-ink)]">{sel.label}</span> · {state.offset === 0 ? presetLabel : rangeLabel}
+              {state.filters.length > 0 && ` · ${state.filters.length} filter${state.filters.length > 1 ? "s" : ""}`}
+            </p>
+            <Seg<"bar" | "line">
+              options={[
+                { value: "bar", label: "Bar" },
+                { value: "line", label: "Line" },
+              ]}
+              value={mode}
+              onChange={setMode}
+              ariaLabel="Chart type"
+              className="ml-auto shrink-0"
             />
-            <div className="mt-4 flex justify-center text-[13px] text-[var(--o-ink-2)]">
-              {compare ? (
-                <AreaLegend current={sel.label} className="[&>span:first-child>span]:bg-analytics" />
-              ) : (
-                <span className="flex items-center gap-1.5">
-                  <span className="h-0.5 w-3 rounded bg-analytics" />
-                  {sel.label}
-                </span>
-              )}
-            </div>
           </div>
-        )}
-      </Panel>
+          {mode === "bar" ? (
+            <OverlapBars
+              key={`${data.sig}|${metric}`}
+              data={bars}
+              color={TONE}
+              frontLabel={sel.label}
+              backLabel={backIsViews ? "Views" : "Previous period"}
+              highlight={highlight}
+              onBarClick={(i) => {
+                const b = data.series[i];
+                if (b.future) return;
+                setPicked({ sig: `${data.sig}|${metric}`, index: i });
+                const target = drillDown(data.unit, { start: b.start, end: b.start, label: b.label, title: b.title, future: b.future }, data.now, data.tz);
+                toast(`Showing ${data.unit === "day" ? b.label : b.title}`);
+                if (target) update({ date: target.date, offset: target.offset });
+              }}
+            />
+          ) : (
+            <div className="text-analytics">
+              <AreaChart
+                key={`${data.sig}|${metric}|line`}
+                data={data.series.map((b) => bucketValue(b, metric))}
+                previous={compare && data.previous ? data.previous.map((b) => bucketValue(b, metric)) : undefined}
+                labels={data.series.map((b) => b.label)}
+                heightClass="h-[320px]"
+                format={(v) => (metric === "bounceRate" ? `${v}%` : metric === "duration" ? formatDuration(v) : formatNumber(v))}
+                seriesLabel={sel.label}
+              />
+              <div className="mt-4 flex justify-center text-[13px] text-[var(--o-ink-2)]">
+                {compare ? (
+                  <AreaLegend current={sel.label} className="[&>span:first-child>span]:bg-analytics" />
+                ) : (
+                  <span className="flex items-center gap-1.5">
+                    <span className="h-0.5 w-3 rounded bg-analytics" />
+                    {sel.label}
+                  </span>
+                )}
+              </div>
+            </div>
+          )}
+        </Panel>
 
-      <div className="mt-4 grid gap-4 lg:grid-cols-2">
-        {PANELS.map((p) => (
-          <BreakdownPanel key={p.id} panel={p} visitors={data.cur.visitors} windowKey={data.windowKey} onFilter={(table, value) => addFilter({ table, value })} />
-        ))}
+        <div className="mt-4 grid gap-4 lg:grid-cols-2">
+          {PANELS.map((p) => (
+            <BreakdownPanel key={p.id} panel={p} onFilter={(table, value) => addFilter({ table, value })} />
+          ))}
+        </div>
+
+        <TrafficHeatmap />
+        <Goals />
       </div>
-
-      <TrafficHeatmap />
-      <Goals visitors={data.cur.visitors} windowKey={data.windowKey} canonical={state.date === "30day" && state.offset === 0 && state.filters.length === 0} />
     </>
   );
 }
@@ -225,24 +245,13 @@ function rowLabel(label: string, icon?: string, meta?: string): ReactNode {
   );
 }
 
-function BreakdownPanel({
-  panel,
-  visitors,
-  windowKey,
-  onFilter,
-}: {
-  panel: (typeof PANELS)[number];
-  visitors: number;
-  windowKey: string;
-  onFilter: (table: string, value: string) => void;
-}) {
-  const { state } = useDashboard();
-  const [tab, setTab] = useState(panel.tabs[0].value);
+function BreakdownPanel({ panel, onFilter }: { panel: (typeof PANELS)[number]; onFilter: (table: DimensionId, value: string) => void }) {
+  const { data } = useDashboard();
+  const [tab, setTab] = useState<DimensionId>(panel.tabs[0].value);
   const [expanded, setExpanded] = useState(false);
-  const table = TABLES[tab];
-  const rows: ShareRow[] = tableRows(tab, visitors, windowKey, state.filters).map((r) => ({
-    key: r.label,
-    label: rowLabel(r.label, r.row.icon, r.row.meta),
+  const rows: ShareRow[] = (data.tables[tab] ?? []).map((r) => ({
+    key: r.value,
+    label: rowLabel(r.label, r.icon, r.meta),
     count: r.count,
   }));
   const more = rows.length > 8;
@@ -264,14 +273,16 @@ function BreakdownPanel({
       </div>
       <ShareTable
         rows={rows}
-        head={table.head}
+        head={DIMENSIONS[tab].head}
         color={TONE}
         limit={expanded ? rows.length : 8}
         onRowClick={(r) => onFilter(tab, r.key)}
         className="flex-1 shadow-[inset_0_1px_0_var(--o-line)]"
         footer={
           <div className="flex h-10 items-center px-4">
-            {more ? (
+            {rows.length === 0 ? (
+              <span className="text-[var(--o-ink-3)]">No {DIMENSIONS[tab].head.toLowerCase()} data for this period</span>
+            ) : more ? (
               <button type="button" onClick={() => setExpanded((v) => !v)} className="group inline-flex items-center gap-1 text-[var(--o-ink-2)] hover:text-[var(--o-ink)]">
                 {expanded ? "Less" : "More"}
                 <span aria-hidden className={cn("transition-transform duration-150", expanded ? "-rotate-90" : "group-hover:translate-x-0.5")}>
@@ -307,19 +318,10 @@ function hourName(h: number): string {
 }
 
 function TrafficHeatmap() {
-  const { state } = useDashboard();
+  const { data } = useDashboard();
   const [kind, setKind] = useState<"visitors" | "views">("visitors");
   const [hover, setHover] = useState<{ d: number; h: number } | null>(null);
-
-  const grid = useMemo(() => {
-    const w = getWindow(state.date, state.offset);
-    const buckets = applyFilters(w.buckets, state.filters);
-    const g = heatmap(w, buckets);
-    if (kind === "visitors") return g;
-    const t = sumBuckets(buckets);
-    const r = t.visitors ? t.views / t.visitors : 0;
-    return g.map((row) => row.map((v) => Math.round(v * r)));
-  }, [state, kind]);
+  const grid = data.heatmap[kind];
 
   const max = Math.max(1, ...grid.flat());
 
@@ -389,48 +391,6 @@ function TrafficHeatmap() {
           )}
         </div>
       </div>
-    </Panel>
-  );
-}
-
-/* ------------------------------------------------------------------ */
-/* Goals                                                               */
-/* ------------------------------------------------------------------ */
-
-function Goals({ visitors, windowKey, canonical }: { visitors: number; windowKey: string; canonical: boolean }) {
-  const goals = goalConversions(visitors, windowKey, canonical);
-  return (
-    <Panel className="mt-4">
-      <PanelHead title="Goals" count={goals.length} />
-      <ul>
-        {goals.map((g) => {
-          const rate = g.total ? g.converted / g.total : 0;
-          const I = g.kind === "event" ? Lightning : Eye;
-          return (
-            <li
-              key={g.id}
-              className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-6 gap-y-2 px-5 py-3.5 shadow-[inset_0_-1px_0_var(--o-line)] last:shadow-none sm:grid-cols-[minmax(0,1fr)_minmax(160px,320px)_72px]"
-            >
-              <div className="min-w-0">
-                <div className="truncate font-medium text-[var(--o-ink)]">{g.name}</div>
-                <div className="mt-0.5 flex items-center gap-1.5 text-xs text-[var(--o-ink-3)]">
-                  <I size={13} />
-                  {g.kind === "event" ? "Event" : "Page view"} <span className="font-mono">{g.target}</span>
-                </div>
-              </div>
-              <div className="order-last col-span-2 sm:order-none sm:col-span-1">
-                <div className="mb-1.5 text-[13px] text-[var(--o-ink-2)] tabular-nums">
-                  {formatNumber(g.converted)} / {formatNumber(g.total)}
-                </div>
-                <div className="h-2 overflow-hidden rounded-full bg-[var(--o-track)]">
-                  <div className="h-full origin-left animate-fill rounded-full" style={{ width: `${Math.max(0.5, rate * 100)}%`, background: TONE }} />
-                </div>
-              </div>
-              <span className="text-right text-[15px] font-bold text-[var(--o-ink)] tabular-nums">{formatPercent(rate)}</span>
-            </li>
-          );
-        })}
-      </ul>
     </Panel>
   );
 }

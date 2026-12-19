@@ -1,10 +1,164 @@
-import type { FlowStep, FlowStepType } from "@/lib/mock/email";
+import type { AutomationStep, AutomationTrigger, PersonStage } from "@/db/schema";
+import type { AutomationStats } from "./types";
 
 /**
  * Automation canvas model + vertical auto-layout (SITE_SPEC 7.6), after MailCheap's canvas: fixed-size
  * cards on a centered column, conditions split into Yes/No columns, an end pill closing every path.
  * Coordinates are in canvas pixels with x = 0 on the trigger's center line.
  */
+
+/* ------------------------------------------------------------------ */
+/* Canvas model ↔ stored AutomationStep[]                              */
+/* ------------------------------------------------------------------ */
+
+/** Canvas step kinds. "action" = add a tag or notify the team, "crm" = set the stage, "social" = add to an ad audience (a tag). */
+export type FlowStepType = "email" | "wait" | "condition" | "action" | "crm" | "social";
+export type ConditionCheck = "opened_previous" | "clicked_previous" | "has_tag" | "is_customer";
+
+export type FlowStep = {
+  id: string;
+  type: FlowStepType;
+  /** Email */
+  subject?: string;
+  preview?: string;
+  body?: string;
+  /** Wait */
+  amount?: number;
+  unit?: "minutes" | "hours" | "days";
+  /** Condition */
+  check?: ConditionCheck;
+  /** has_tag condition, add_tag action, social audience */
+  tag?: string;
+  /** Action */
+  action?: "add_tag" | "notify";
+  message?: string;
+  /** CRM */
+  stage?: PersonStage;
+  yes?: FlowStep[];
+  no?: FlowStep[];
+};
+
+/** add_tag steps made from the "Post to social" tile keep a UI hint so they reopen as social steps. */
+type StoredAddTag = Extract<AutomationStep, { type: "add_tag" }> & { ui?: "social" };
+
+export function fromSteps(steps: AutomationStep[]): FlowStep[] {
+  return steps.map((s): FlowStep => {
+    switch (s.type) {
+      case "email":
+        return { id: s.id, type: "email", subject: s.subject, preview: s.previewText ?? "", body: s.bodyHtml };
+      case "wait":
+        return { id: s.id, type: "wait", amount: s.amount, unit: s.unit };
+      case "condition":
+        return { id: s.id, type: "condition", check: s.check, tag: s.tag, yes: fromSteps(s.yes ?? []), no: fromSteps(s.no ?? []) };
+      case "add_tag":
+        return (s as StoredAddTag).ui === "social" ? { id: s.id, type: "social", tag: s.tag } : { id: s.id, type: "action", action: "add_tag", tag: s.tag };
+      case "notify":
+        return { id: s.id, type: "action", action: "notify", message: s.message };
+      case "set_stage":
+        return { id: s.id, type: "crm", stage: s.stage };
+    }
+  });
+}
+
+export function toSteps(flow: FlowStep[]): AutomationStep[] {
+  return flow.map((s): AutomationStep => {
+    switch (s.type) {
+      case "email":
+        return { id: s.id, type: "email", subject: s.subject ?? "", previewText: s.preview ?? "", bodyHtml: s.body ?? "" };
+      case "wait":
+        return { id: s.id, type: "wait", amount: Math.max(1, Math.round(s.amount ?? 1)), unit: s.unit ?? "days" };
+      case "condition":
+        return {
+          id: s.id,
+          type: "condition",
+          check: s.check ?? "opened_previous",
+          ...(s.check === "has_tag" ? { tag: s.tag ?? "" } : {}),
+          yes: toSteps(s.yes ?? []),
+          no: toSteps(s.no ?? []),
+        };
+      case "action":
+        return s.action === "notify"
+          ? { id: s.id, type: "notify", message: s.message ?? "" }
+          : { id: s.id, type: "add_tag", tag: s.tag?.trim() || "Engaged" };
+      case "crm":
+        return { id: s.id, type: "set_stage", stage: s.stage ?? "mql" };
+      case "social":
+        return { id: s.id, type: "add_tag", tag: s.tag?.trim() || "Retarget", ui: "social" } as StoredAddTag;
+    }
+  });
+}
+
+export const STAGE_NAMES: Record<PersonStage, string> = {
+  lead: "Lead",
+  subscriber: "Subscriber",
+  mql: "MQL",
+  opportunity: "Opportunity",
+  customer: "Customer",
+  churned: "Churned",
+};
+
+export const CHECKS: { id: ConditionCheck; label: string }[] = [
+  { id: "opened_previous", label: "Opened the previous email" },
+  { id: "clicked_previous", label: "Clicked a link in the previous email" },
+  { id: "has_tag", label: "Have a tag" },
+  { id: "is_customer", label: "Are a customer" },
+];
+
+export const SOCIAL_AUDIENCES: { tag: string; label: string }[] = [
+  { tag: "Retarget", label: "Add to retargeting audience" },
+  { tag: "Lookalike", label: "Add to lookalike audience" },
+];
+
+/** The title a card shows for a step. */
+export function titleOf(s: FlowStep): string {
+  switch (s.type) {
+    case "email":
+      return s.subject?.trim() || "Untitled email";
+    case "wait":
+      return waitLabel(s);
+    case "condition":
+      return s.check === "has_tag" ? `Have the tag ${s.tag?.trim() || "…"}` : (CHECKS.find((c) => c.id === s.check)?.label ?? "Opened the previous email");
+    case "action":
+      return s.action === "notify" ? `Notify the team${s.message?.trim() ? `: ${s.message.trim()}` : ""}` : `Add tag: ${s.tag?.trim() || "…"}`;
+    case "crm":
+      return `Move to stage: ${STAGE_NAMES[s.stage ?? "mql"]}`;
+    case "social":
+      return SOCIAL_AUDIENCES.find((a) => a.tag === s.tag)?.label ?? `Add to audience: ${s.tag ?? "…"}`;
+  }
+}
+
+/** The stat line in a card's footer, from real runs and sends. */
+export function statOf(s: FlowStep, stats: AutomationStats): string {
+  const st = stats.steps[s.id];
+  const n = (v: number) => v.toLocaleString("en-US");
+  if (s.type === "email") {
+    if (!st?.sent) return "Not sent yet";
+    return `${Math.round(((st.opened ?? 0) / st.sent) * 100)}% opened · ${n(st.sent)} sent`;
+  }
+  if (!st?.reached) return "No one has reached it yet";
+  if (s.type === "condition") return `${n(st.yes ?? 0)} yes · ${n(st.no ?? 0)} no`;
+  return `${n(st.reached)} ${s.type === "action" && s.action === "notify" ? "notified" : "added"}`;
+}
+
+export const TRIGGER_TYPES: { id: AutomationTrigger["type"]; label: string }[] = [
+  { id: "subscribed", label: "Joins the newsletter" },
+  { id: "form_submitted", label: "Submits a form" },
+  { id: "tag_added", label: "Is tagged" },
+  { id: "stage_changed", label: "Moves to a stage" },
+];
+
+export function triggerTitle(t: AutomationTrigger): string {
+  switch (t.type) {
+    case "subscribed":
+      return "Joins the newsletter";
+    case "form_submitted":
+      return t.form ? `Submits the ${t.form} form` : "Submits a form";
+    case "tag_added":
+      return `Is tagged ${t.tag || "…"}`;
+    case "stage_changed":
+      return `Moves to ${STAGE_NAMES[t.stage]}`;
+  }
+}
 
 export const GAP = 56;
 export const COLUMN_GAP = 40;
@@ -56,7 +210,8 @@ function stepPath(sx: number, sy: number, tx: number, ty: number): string {
   return `M${sx},${sy} V${mid - r} Q${sx},${mid} ${sx + dir * r},${mid} H${tx - dir * r} Q${tx},${mid} ${tx},${mid + r} V${ty}`;
 }
 
-export function layoutFlow(flow: FlowStep[]): Layout {
+/** `ends` = finished runs per list key ("root", "<conditionId>:yes|no"), shown on the end pills. */
+export function layoutFlow(flow: FlowStep[], ends: Record<string, number> = {}): Layout {
   const nodes: LaidNode[] = [];
   const edges: Edge[] = [];
   const places: Place[] = [];
@@ -85,7 +240,6 @@ export function layoutFlow(flow: FlowStep[]): Layout {
     y: number,
     from: { id: string; x: number; bottom: number },
     branch?: string,
-    finished?: number,
     suffix = "",
   ) => {
     let prev = from;
@@ -113,17 +267,17 @@ export function layoutFlow(flow: FlowStep[]): Layout {
         const left = x - (wy + COLUMN_GAP + wn) / 2;
         const before = emailCount;
         const waitedBefore = waited;
-        layoutList(yes, `${step.id}:yes`, left + wy / 2, top + BRANCH_DROP, prev, "Yes", step.finishedYes, suffix);
+        layoutList(yes, `${step.id}:yes`, left + wy / 2, top + BRANCH_DROP, prev, "Yes", suffix);
         const afterYes = emailCount;
         emailCount = before;
         waited = waitedBefore;
-        layoutList(no, `${step.id}:no`, left + wy + COLUMN_GAP + wn / 2, top + BRANCH_DROP, prev, "No", step.finishedNo, `${suffix}b`);
+        layoutList(no, `${step.id}:no`, left + wy + COLUMN_GAP + wn / 2, top + BRANCH_DROP, prev, "No", `${suffix}b`);
         emailCount = Math.max(afterYes, emailCount);
         return;
       }
     }
     const endId = `end:${listKey}`;
-    nodes.push({ id: endId, kind: "end", x, y: top, ...SIZES.end, finished });
+    nodes.push({ id: endId, kind: "end", x, y: top, ...SIZES.end, finished: ends[listKey] });
     connect(prev, { id: endId, x, y: top }, { list: listKey, index: list.length, canSplit: true }, label);
   };
 
@@ -204,16 +358,16 @@ export function listAt(flow: FlowStep[], key: string): FlowStep[] {
 }
 
 export const NEW_STEP: Record<FlowStepType, Omit<FlowStep, "id">> = {
-  email: { type: "email", title: "Untitled email", stat: "Draft · not sent yet" },
-  wait: { type: "wait", title: "", amount: 1, unit: "days" },
-  condition: { type: "condition", title: "Clicked a link in the last email", stat: "No one has reached it yet", yes: [], no: [] },
-  action: { type: "action", title: "Add tag: Engaged", stat: "No one has reached it yet" },
-  crm: { type: "crm", title: "Add to CRM as Lead · Owner: Ana", stat: "No one has reached it yet" },
-  social: { type: "social", title: "Add to retargeting audience", stat: "No one has reached it yet" },
+  email: { type: "email", subject: "", preview: "", body: "<p>Hi {{first_name}},</p><p><br></p>" },
+  wait: { type: "wait", amount: 1, unit: "days" },
+  condition: { type: "condition", check: "opened_previous", yes: [], no: [] },
+  action: { type: "action", action: "add_tag", tag: "Engaged" },
+  crm: { type: "crm", stage: "mql" },
+  social: { type: "social", tag: "Retarget" },
 };
 
 export function waitLabel(step: FlowStep): string {
   const n = step.amount ?? 1;
-  const unit = step.unit === "hours" ? "hour" : "day";
+  const unit = step.unit === "hours" ? "hour" : step.unit === "minutes" ? "minute" : "day";
   return `Wait ${n} ${unit}${n === 1 ? "" : "s"}`;
 }

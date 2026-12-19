@@ -3,7 +3,7 @@ import type { ReactNode } from "react";
 import { Avatar, Favicon, Tag } from "@/components/ui/parts";
 import { cn } from "@/lib/cn";
 import { MODULES, type ModuleId, type TagColor } from "@/lib/modules";
-import { STAGES, type Company, type Stage } from "@/lib/mock/crm";
+import { STAGES, type CompanyRef, type Stage } from "./model";
 
 /* Twenty field renderers (SITE_SPEC 7.2). Server-safe: used by the table, the side panel and Home. */
 
@@ -49,8 +49,8 @@ export function Chip({ icon, children, className }: { icon: ReactNode; children:
   );
 }
 
-export function CompanyChip({ company }: { company: Company }) {
-  return <Chip icon={<Favicon domain={company.domain} size={14} />}>{company.name}</Chip>;
+export function CompanyChip({ company }: { company: Pick<CompanyRef, "name" | "domain"> }) {
+  return <Chip icon={<Favicon domain={company.domain || company.name} size={14} />}>{company.name}</Chip>;
 }
 
 export function PersonChip({ name, label }: { name: string; label?: string }) {

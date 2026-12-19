@@ -4,45 +4,51 @@ import { Plus } from "@phosphor-icons/react";
 import { Fragment, useState } from "react";
 import { cn } from "@/lib/cn";
 import { MONTHS } from "@/lib/format";
-import { NOW } from "@/lib/mock/now";
-import type { SocialPost } from "@/lib/mock/social";
-import { PostCard, type CardActions } from "./PostCard";
-import { clock, HOURS, isPastSlot, parse, sameDay, TODAY, WEEKDAYS_LONG, weekdayIndex } from "./dates";
+import type { ChannelView } from "./config";
+import { PostCard, type CalPost, type CardActions } from "./PostCard";
+import { clock, DEFAULT_HOURS, isPastSlot, sameDay, wallDate, WEEKDAYS_LONG, weekdayIndex } from "./dates";
 
-/* Postiz week (and day) grid, light: SITE_SPEC 7.12. */
+/* Postiz week (and day) grid, light: SITE_SPEC 7.12. All dates are wall dates in the workspace zone. */
 
 export type DragApi = {
   draggingId: string | null;
-  onDragStart: (post: SocialPost) => void;
+  onDragStart: (post: CalPost) => void;
   onDragEnd: () => void;
   /** Drop the dragged post into a slot. `hour` null = keep the post's time of day (month view). */
   onDrop: (postId: string, day: Date, hour: number | null) => void;
 };
 
-const NOW_PCT = `${(NOW.getMinutes() / 60) * 100}%`;
-
 export function WeekView({
   days,
   posts,
+  channels,
+  now,
   actions,
   drag,
   onSlot,
 }: {
   days: Date[];
-  posts: SocialPost[];
+  posts: CalPost[];
+  channels: Map<string, ChannelView>;
+  /** Current wall time in the workspace zone. */
+  now: Date;
   actions: CardActions;
   drag: DragApi;
   onSlot: (at: Date) => void;
 }) {
   const [over, setOver] = useState<string | null>(null);
-  const showsToday = days.some((d) => sameDay(d, TODAY));
+  const showsToday = days.some((d) => sameDay(d, now));
   const single = days.length === 1;
+  const nowPct = `${(now.getUTCMinutes() / 60) * 100}%`;
 
-  const postsAt = (day: Date, hour: number) =>
-    posts.filter((p) => {
-      const d = parse(p.at);
-      return sameDay(d, day) && d.getHours() === hour;
-    });
+  // 7:00–21:00 by default, widened to fit posts scheduled outside those hours.
+  const inView = posts.filter((p) => days.some((d) => sameDay(p.at, d)));
+  const hourList = inView.map((p) => p.at.getUTCHours());
+  const first = Math.min(DEFAULT_HOURS.first, ...hourList);
+  const last = Math.max(DEFAULT_HOURS.last, ...hourList);
+  const HOURS = Array.from({ length: last - first + 1 }, (_, i) => first + i);
+
+  const postsAt = (day: Date, hour: number) => inView.filter((p) => sameDay(p.at, day) && p.at.getUTCHours() === hour);
 
   return (
     <div className="min-h-0 flex-1 overflow-auto p-4">
@@ -54,44 +60,44 @@ export function WeekView({
         <div aria-hidden className="sticky top-0 z-10 h-[62px] bg-white shadow-[0_4px_0_white]" style={{ gridRow: 1, gridColumn: "1 / -1" }} />
         <div className="sticky top-0 z-20" style={{ gridRow: 1, gridColumn: 1 }} />
         {days.map((d, i) => {
-          const today = sameDay(d, TODAY);
+          const today = sameDay(d, now);
           return (
             <div
-              key={d.toDateString()}
+              key={d.toISOString()}
               className="sticky top-0 z-20 flex h-[62px] flex-col items-center justify-center rounded-[8px] bg-[var(--o-canvas)]"
               style={{ gridRow: 1, gridColumn: i + 2 }}
             >
               <span className={cn("text-[14px] font-medium", today ? "text-[#d6409f]" : "text-[var(--o-ink-2)]")}>{WEEKDAYS_LONG[weekdayIndex(d)]}</span>
               <span className={cn("flex items-center gap-1.5 text-[14px] font-semibold tabular-nums", today && "text-[#d6409f]")}>
                 {today && <i className="size-1.5 rounded-full bg-[#d6409f]" />}
-                {MONTHS[d.getMonth()]} {d.getDate()}
+                {MONTHS[d.getUTCMonth()]} {d.getUTCDate()}
               </span>
             </div>
           );
         })}
 
         {HOURS.map((h, r) => {
-          const nowRow = showsToday && h === NOW.getHours();
+          const nowRow = showsToday && h === now.getUTCHours();
           return (
             <Fragment key={h}>
               <div className="relative pt-1 text-[13px] text-[var(--o-ink-3)] tabular-nums" style={{ gridRow: r + 2, gridColumn: 1 }}>
                 {nowRow ? (
                   <span
                     className="absolute top-[var(--now)] left-0 z-[16] -translate-y-1/2 rounded-[6px] bg-[#d6409f] px-1.5 text-[12px] leading-5 font-medium text-white"
-                    style={{ "--now": NOW_PCT } as React.CSSProperties}
+                    style={{ "--now": nowPct } as React.CSSProperties}
                   >
-                    {clock(NOW)}
+                    {clock(now)}
                   </span>
                 ) : (
                   `${h}:00`
                 )}
               </div>
               {days.map((d, c) => {
-                const key = `${d.toDateString()}-${h}`;
+                const key = `${d.toISOString()}-${h}`;
                 const items = postsAt(d, h);
-                const past = isPastSlot(d, h);
+                const past = isPastSlot(d, h, now);
                 const isOver = over === key;
-                const today = sameDay(d, TODAY);
+                const today = sameDay(d, now);
                 return (
                   <div
                     key={key}
@@ -122,6 +128,8 @@ export function WeekView({
                       <PostCard
                         key={p.id}
                         post={p}
+                        channel={channels.get(p.channelId)}
+                        now={now}
                         actions={actions}
                         dragging={drag.draggingId === p.id}
                         onDragStart={drag.onDragStart}
@@ -140,7 +148,7 @@ export function WeekView({
                       <button
                         type="button"
                         aria-label={`Create a post on ${WEEKDAYS_LONG[weekdayIndex(d)]} at ${h}:00`}
-                        onClick={() => onSlot(new Date(d.getFullYear(), d.getMonth(), d.getDate(), h))}
+                        onClick={() => onSlot(wallDate(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), h))}
                         className="absolute inset-0 m-auto grid size-8 place-items-center rounded-[8px] bg-[#171717] text-white opacity-0 transition-[opacity,scale] duration-150 group-hover/cell:opacity-100 focus-visible:opacity-100 active:scale-95"
                       >
                         <Plus size={16} weight="bold" />
@@ -151,13 +159,13 @@ export function WeekView({
                         <span
                           aria-hidden
                           className="pointer-events-none absolute -inset-x-px top-[var(--now)] z-[15] h-[3px] -translate-y-1/2 bg-[#d6409f] before:absolute before:top-1/2 before:left-0 before:h-3 before:w-[3px] before:-translate-y-1/2 before:rounded-full before:bg-[#d6409f]"
-                          style={{ "--now": NOW_PCT } as React.CSSProperties}
+                          style={{ "--now": nowPct } as React.CSSProperties}
                         />
                       ) : (
                         <span
                           aria-hidden
                           className="pointer-events-none absolute -inset-x-px top-[var(--now)] z-[15] h-px bg-[#d6409f]/40"
-                          style={{ "--now": NOW_PCT } as React.CSSProperties}
+                          style={{ "--now": nowPct } as React.CSSProperties}
                         />
                       ))}
                   </div>

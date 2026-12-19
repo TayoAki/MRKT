@@ -3,10 +3,10 @@
 import { Plus } from "@phosphor-icons/react";
 import { useState } from "react";
 import { cn } from "@/lib/cn";
-import type { SocialPost } from "@/lib/mock/social";
-import { PostCard, type CardActions } from "./PostCard";
+import type { ChannelView } from "./config";
+import { PostCard, type CalPost, type CardActions } from "./PostCard";
 import type { DragApi } from "./WeekView";
-import { isPastDay, monthGrid, parse, sameDay, TODAY, WEEKDAYS_LONG, WEEKDAYS_SHORT } from "./dates";
+import { isPastDay, monthGrid, sameDay, shortDay, wallDate, WEEKDAYS_LONG, WEEKDAYS_SHORT } from "./dates";
 
 /* Postiz month view, light: 7 columns, a 62px header row and 6 Monday-first weeks (SITE_SPEC 7.12). */
 
@@ -15,13 +15,18 @@ const MAX_VISIBLE = 3;
 export function MonthView({
   month,
   posts,
+  channels,
+  now,
   actions,
   drag,
   onSlot,
   onShowDay,
 }: {
   month: Date;
-  posts: SocialPost[];
+  posts: CalPost[];
+  channels: Map<string, ChannelView>;
+  /** Current wall time in the workspace zone. */
+  now: Date;
   actions: CardActions;
   drag: DragApi;
   onSlot: (at: Date) => void;
@@ -40,11 +45,11 @@ export function MonthView({
           </div>
         ))}
         {days.map((d) => {
-          const key = d.toDateString();
-          const inMonth = d.getMonth() === month.getMonth();
-          const past = isPastDay(d);
-          const today = sameDay(d, TODAY);
-          const items = posts.filter((p) => sameDay(parse(p.at), d));
+          const key = d.toISOString();
+          const inMonth = d.getUTCMonth() === month.getUTCMonth();
+          const past = isPastDay(d, now);
+          const today = sameDay(d, now);
+          const items = posts.filter((p) => sameDay(p.at, d));
           const isOver = over === key;
           return (
             <div
@@ -77,13 +82,13 @@ export function MonthView({
                     today ? "bg-[#d6409f] text-white" : inMonth ? "text-[var(--o-ink)]" : "text-[var(--o-ink-4)]",
                   )}
                 >
-                  {d.getDate()}
+                  {d.getUTCDate()}
                 </span>
                 {!past && !drag.draggingId && (
                   <button
                     type="button"
-                    aria-label={`Create a post on ${key}`}
-                    onClick={() => onSlot(new Date(d.getFullYear(), d.getMonth(), d.getDate(), 9))}
+                    aria-label={`Create a post on ${shortDay(d)}`}
+                    onClick={() => onSlot(wallDate(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), sameDay(d, now) ? Math.min(23, now.getUTCHours() + 1) : 9))}
                     className="grid size-6 place-items-center rounded-[6px] bg-[#171717] text-white opacity-0 transition-opacity duration-150 group-hover/cell:opacity-100 focus-visible:opacity-100"
                   >
                     <Plus size={12} weight="bold" />
@@ -95,6 +100,8 @@ export function MonthView({
                   <PostCard
                     key={p.id}
                     post={p}
+                    channel={channels.get(p.channelId)}
+                    now={now}
                     compact
                     actions={actions}
                     dragging={drag.draggingId === p.id}

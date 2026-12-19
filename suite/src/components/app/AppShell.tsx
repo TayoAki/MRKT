@@ -3,10 +3,11 @@
 import { CaretUpDown, Gear, List, MagnifyingGlass, Question, SignOut, X } from "@phosphor-icons/react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
+import { createContext, useContext, useState, type ReactNode } from "react";
 import { cn } from "@/lib/cn";
 import { Avatar, Kbd, LogoMark } from "@/components/ui/parts";
 import { CommandMenuProvider, useCommandMenu } from "./CommandMenu";
+import { DemoBanner } from "./DemoBanner";
 import { NavIcon } from "./NavIcon";
 import { NAV, activeHref } from "./nav";
 import { ToastProvider } from "./Toast";
@@ -60,13 +61,11 @@ export function AppShell({
 
 function ShellFrame({ children, logoutAction }: { children: ReactNode; logoutAction?: () => Promise<void> }) {
   const pathname = usePathname();
-  const [drawer, setDrawer] = useState(false);
+  // The mobile drawer is open only on the path where it was opened, so navigating closes it.
+  const [drawerPath, setDrawerPath] = useState<string | null>(null);
+  const drawer = drawerPath === pathname;
+  const setDrawer = (open: boolean) => setDrawerPath(open ? pathname : null);
   const { open } = useCommandMenu();
-
-  // Close the mobile drawer on navigation.
-  useEffect(() => {
-    setDrawer(false);
-  }, [pathname]);
 
   return (
     <div className="flex h-dvh overflow-hidden bg-[var(--o-ground)] text-[13px] leading-5 text-[var(--o-ink)]">
@@ -112,6 +111,7 @@ function ShellFrame({ children, logoutAction }: { children: ReactNode; logoutAct
             <MagnifyingGlass size={18} />
           </button>
         </div>
+        <DemoBanner />
         <div id="app-scroll" className="min-h-0 flex-1 overflow-y-auto">
           {children}
         </div>

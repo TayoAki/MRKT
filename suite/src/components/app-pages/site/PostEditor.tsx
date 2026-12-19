@@ -18,23 +18,32 @@ import {
   type Icon,
 } from "@phosphor-icons/react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import {
   useCallback,
   useEffect,
   useLayoutEffect,
   useRef,
   useState,
+  useTransition,
   type KeyboardEvent,
   type RefObject,
 } from "react";
 import { cn } from "@/lib/cn";
+import { dateTimeLabel } from "@/lib/datetime";
+import { useWorkspace } from "@/components/app/AppShell";
+import { useToast } from "@/components/app/Toast";
 import { Button } from "@/components/ui/Button";
+import { savePost, unpublishPost, unschedulePost, type PostFieldsInput } from "@/app/app/site/actions";
 import { caretBlock, fromHtml, isEmptyBlock, offsetWithin, placeCaret } from "../email/editable";
 import { useDismiss, useResetOnHide } from "../email/useDismiss";
-import { CARD_HTML, DEFAULT_EXCERPT, DEFAULT_POST_BODY, DEFAULT_TITLE, POST_PROSE, type CardId } from "./editor-content";
+import { ConfirmDialog } from "./ConfirmDialog";
+import { cardHtml, EMPTY_BODY, POST_PROSE, URL_CARDS, type CardId } from "./editor-content";
+import { COVER_GRADIENTS, coverStyle, slugify, type PostStatus } from "./post-meta";
 import { PostPreview } from "./PostPreview";
 import { PostSettings } from "./PostSettings";
-import { PublishFlow, type PublishResult } from "./PublishFlow";
+import { PublishFlow, type PublishDone } from "./PublishFlow";
+import type { EditorPost, PublishOptions } from "./types";
 
 type CardItem = { id: CardId; label: string; shortcut: string; icon: Icon; color?: string };
 
@@ -61,8 +70,12 @@ const CARD_SECTIONS: { label: string; items: CardItem[] }[] = [
   },
 ];
 
-type MenuState = { mode: "slash" | "plus"; block: HTMLElement; query: string; index: number; top: number };
+type MenuState = { mode: "slash" | "plus"; block: HTMLElement; query: string; index: number; top: number; urlFor?: CardItem };
 type Tk = { key: string; top: number; target: "title" | "excerpt" | HTMLElement };
+type SaveState = "idle" | "dirty" | "saving" | "saved" | "error";
+
+const AUTOSAVE_MS = 800;
+const STATUS_LABEL: Record<PostStatus | "new", string> = { new: "New", draft: "Draft", scheduled: "Scheduled", published: "Published" };
 
 function useAutoHeight(ref: RefObject<HTMLTextAreaElement | null>, value: string) {
   useLayoutEffect(() => {
@@ -80,48 +93,184 @@ function useAutoHeight(ref: RefObject<HTMLTextAreaElement | null>, value: string
 
 /**
  * Post editor (SITE_SPEC 7.8): Ghost's Koenig column — auto-height title, excerpt, Georgia body, TK
- * markers, the "+" button and `/` card menu — with writing focus fading the header chrome, and the
- * three-step publish flow.
+ * markers, the "+" button and `/` card menu — with writing focus fading the header chrome, autosave
+ * ("Draft · saved", ⌘S saves now), the settings drawer and the three-step publish flow.
  */
-export function PostEditor() {
-  const [title, setTitle] = useState(DEFAULT_TITLE);
-  const [excerpt, setExcerpt] = useState(DEFAULT_EXCERPT);
-  const [feature, setFeature] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [status, setStatus] = useState<"Draft" | "Published" | "Scheduled">("Draft");
+export function PostEditor({
+  initial,
+  options,
+  defaultAuthor,
+  onCreated,
+}: {
+  initial: EditorPost | null;
+  options: PublishOptions;
+  defaultAuthor: string;
+  onCreated: (id: string) => void;
+}) {
+  const router = useRouter();
+  const { toast } = useToast();
+  const { workspace } = useWorkspace();
+  const tz = workspace.timezone;
+  const [, startTransition] = useTransition();
+
+  const [postId, setPostId] = useState<string | null>(initial?.id ?? null);
+  const [title, setTitle] = useState(initial?.title ?? "");
+  const [excerpt, setExcerpt] = useState(initial?.excerpt ?? "");
+  const [tag, setTag] = useState<string | null>(initial?.tag ?? null);
+  const [cover, setCover] = useState<string | null>(initial?.cover ?? null);
+  const [slug, setSlug] = useState(initial?.slug ?? "");
+  const [autoSlug, setAutoSlug] = useState(initial?.autoSlug ?? true);
+  const [featured, setFeatured] = useState(initial?.featured ?? false);
+  const [authorName, setAuthorName] = useState(initial?.authorName || defaultAuthor);
+  const [status, setStatus] = useState<PostStatus | "new">(initial?.status ?? "new");
+  const [publishedAt, setPublishedAt] = useState<Date | null>(initial?.publishedAt ?? null);
+  const [publishedEdit, setPublishedEdit] = useState<{ date: string; time: string } | null>(null);
+  const [scheduledAt, setScheduledAt] = useState<Date | null>(initial?.scheduledAt ?? null);
+  const [emailed, setEmailed] = useState(initial?.emailed ?? false);
+  const [save, setSave] = useState<SaveState>(initial ? "saved" : "idle");
+
   const [focus, setFocus] = useState(false);
   const [plusTop, setPlusTop] = useState<number | null>(null);
   const [menu, setMenu] = useState<MenuState | null>(null);
+  const [cardUrl, setCardUrl] = useState("");
   const [tks, setTks] = useState<Tk[]>([]);
   const [words, setWords] = useState(0);
   const [publishing, setPublishing] = useState(false);
-  const [previewHtml, setPreviewHtml] = useState<string | null>(null);
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [settings, setSettings] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [tkWarning, setTkWarning] = useState(false);
+
   const columnRef = useRef<HTMLDivElement>(null);
   const titleRef = useRef<HTMLTextAreaElement>(null);
   const excerptRef = useRef<HTMLTextAreaElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const plusBlock = useRef<HTMLElement | null>(null);
-  const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [initialHtml] = useState(() => initial?.html || EMPTY_BODY);
+
+  // Autosave bookkeeping (refs so timers and the unmount flush always see the latest values).
+  const idRef = useRef<string | null>(initial?.id ?? null);
+  const htmlRef = useRef(initialHtml);
+  const version = useRef(0);
+  const savedVersion = useRef(0);
+  const inflight = useRef<Promise<boolean> | null>(null);
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const fieldsRef = useRef<Omit<PostFieldsInput, "html">>({ title: "", excerpt: "", tag: null, cover: null, slug: "", autoSlug: true, featured: false, authorName: "" });
+  const flushRef = useRef<(() => Promise<boolean>) | null>(null);
+  /** Set when the user leaves through the Posts link, so a pending first save doesn't rewrite the URL. */
+  const leaving = useRef(false);
+  // Latest field values for timers, ⌘S and the unmount save.
+  useLayoutEffect(() => {
+    fieldsRef.current = {
+      title,
+      excerpt,
+      tag,
+      cover,
+      slug: autoSlug ? slugify(title) || "untitled" : slug,
+      autoSlug,
+      featured,
+      authorName,
+      publishedAt: publishedEdit,
+    };
+  });
+
   const closeMenu = useCallback(() => setMenu(null), []);
   useDismiss(menu !== null, [menuRef], closeMenu);
-  useResetOnHide(() => {
-    setPublishing(false);
-    setPreviewHtml(null);
-    setMenu(null);
-    setFocus(false);
-  });
   useAutoHeight(titleRef, title);
   useAutoHeight(excerptRef, excerpt);
 
+  const hasContent = () =>
+    Boolean(fieldsRef.current.title.trim() || fieldsRef.current.excerpt.trim() || (bodyRef.current?.textContent ?? "").trim() || bodyRef.current?.querySelector("[data-card], hr"));
+
+  /** Saves now (waits for a running save first). Resolves true when everything is saved. */
+  const flush = useCallback(async (): Promise<boolean> => {
+    if (timer.current) clearTimeout(timer.current);
+    while (inflight.current) await inflight.current;
+    if (idRef.current && version.current === savedVersion.current) return true;
+    if (!idRef.current && !hasContent()) return true;
+    const v = version.current;
+    const fields: PostFieldsInput = { ...fieldsRef.current, html: bodyRef.current?.innerHTML ?? htmlRef.current };
+    setSave("saving");
+    const run = (async () => {
+      const res = await savePost(idRef.current, fields);
+      if ("error" in res) {
+        setSave("error");
+        toast(res.error);
+        return false;
+      }
+      if (!idRef.current) {
+        idRef.current = res.id;
+        setPostId(res.id);
+        setStatus((s) => (s === "new" ? "draft" : s));
+        if (!leaving.current) onCreated(res.id);
+      }
+      setSlug(res.slug);
+      savedVersion.current = Math.max(savedVersion.current, v);
+      const clean = version.current === savedVersion.current;
+      setSave(clean ? "saved" : "dirty");
+      if (!clean) timer.current = setTimeout(() => void flushRef.current?.(), AUTOSAVE_MS);
+      return true;
+    })();
+    inflight.current = run;
+    try {
+      return await run;
+    } finally {
+      if (inflight.current === run) inflight.current = null;
+    }
+  }, [onCreated, toast]);
+  useEffect(() => {
+    flushRef.current = flush;
+  }, [flush]);
+
   const dirty = useCallback(() => {
-    setSaving(true);
-    if (saveTimer.current) clearTimeout(saveTimer.current);
-    saveTimer.current = setTimeout(() => setSaving(false), 700);
+    version.current += 1;
+    setSave("dirty");
+    if (timer.current) clearTimeout(timer.current);
+    timer.current = setTimeout(() => void flush(), AUTOSAVE_MS);
+  }, [flush]);
+
+  // Field changes made through the settings drawer and cover buttons (the save reads them after render).
+  const touch = dirty;
+
+  // ⌘S / Ctrl+S saves immediately.
+  useEffect(() => {
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
+        e.preventDefault();
+        void flush();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [flush]);
+
+  // Warn before closing the tab with unsaved changes; save when the editor is hidden or unmounted.
+  useEffect(() => {
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (version.current !== savedVersion.current && (idRef.current || hasContent())) e.preventDefault();
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => {
+      window.removeEventListener("beforeunload", onBeforeUnload);
+      if (timer.current) clearTimeout(timer.current);
+      if (version.current !== savedVersion.current && idRef.current) {
+        void savePost(idRef.current, { ...fieldsRef.current, html: htmlRef.current });
+        savedVersion.current = version.current;
+      }
+    };
   }, []);
-  useEffect(() => () => {
-    if (saveTimer.current) clearTimeout(saveTimer.current);
+
+  useResetOnHide(() => {
+    setPublishing(false);
+    setPreviewUrl(null);
+    setMenu(null);
+    setFocus(false);
+  });
+
+  // Saved cards come back without contenteditable=false (the sanitizer drops it); restore it.
+  useLayoutEffect(() => {
+    bodyRef.current?.querySelectorAll<HTMLElement>("[data-card], figure").forEach((el) => el.setAttribute("contenteditable", "false"));
   }, []);
 
   /** TK markers beside the title, excerpt and any body block containing a "TK" placeholder. */
@@ -145,7 +294,7 @@ export function PostEditor() {
     scanTk();
     window.addEventListener("resize", scanTk);
     return () => window.removeEventListener("resize", scanTk);
-  }, [scanTk, excerpt, feature]);
+  }, [scanTk, excerpt, cover]);
 
   // Writing focus: typing hides the header chrome; 10px of pointer travel brings it back.
   useEffect(() => {
@@ -167,14 +316,14 @@ export function PostEditor() {
     if (e.key.length === 1 || e.key === "Backspace" || e.key === "Enter" || e.key === "Delete") setFocus(true);
   }
 
-  const options = (() => {
+  const options_ = (() => {
     const q = (menu?.query ?? "").toLowerCase();
     return CARD_SECTIONS.map((s) => ({
       ...s,
       items: s.items.filter((it) => it.label.toLowerCase().includes(q) || it.shortcut.slice(1).startsWith(q)),
     })).filter((s) => s.items.length > 0);
   })();
-  const flat = options.flatMap((s) => s.items);
+  const flat = options_.flatMap((s) => s.items);
 
   const updatePlus = useCallback(() => {
     const body = bodyRef.current;
@@ -206,37 +355,55 @@ export function PostEditor() {
   function onBodyInput() {
     const block = caretBlock(bodyRef.current);
     const text = block?.textContent ?? "";
-    if (menu?.mode === "slash") {
+    if (menu?.mode === "slash" && !menu.urlFor) {
       if (!block || block !== menu.block || !text.startsWith("/") || text.length > 24) setMenu(null);
       else setMenu({ ...menu, query: text.slice(1), index: 0 });
     } else if (block && block.tagName === "P" && text === "/") {
       openMenu("slash", block);
     }
+    htmlRef.current = bodyRef.current?.innerHTML ?? htmlRef.current;
+    updatePlus();
+    scanTk();
+    dirty();
+  }
+
+  function insertCard(item: CardItem, url?: string) {
+    const body = bodyRef.current;
+    if (!menu || !body) return;
+    const html = cardHtml(item.id, { newsletter: options.newsletterName, domain: options.siteDomain, url });
+    if (!html) {
+      toast(item.id === "youtube" ? "That isn't a YouTube link" : "Enter a full link starting with https://");
+      return;
+    }
+    const block = menu.block;
+    setMenu(null);
+    setCardUrl("");
+    body.focus({ preventScroll: true });
+    if (!body.contains(block)) return;
+    const card = fromHtml(html);
+    const after = fromHtml(`<p><br></p>`);
+    block.replaceWith(card);
+    card.after(after);
+    placeCaret(after, false);
+    htmlRef.current = body.innerHTML;
     updatePlus();
     scanTk();
     dirty();
   }
 
   function pickCard(item: CardItem | undefined) {
-    const body = bodyRef.current;
-    if (!item || !menu || !body) return;
-    const block = menu.block;
-    setMenu(null);
-    body.focus({ preventScroll: true });
-    if (!body.contains(block)) return;
-    const card = fromHtml(CARD_HTML[item.id]);
-    const after = fromHtml(`<p><br></p>`);
-    block.replaceWith(card);
-    card.after(after);
-    placeCaret(after, false);
-    updatePlus();
-    scanTk();
-    dirty();
+    if (!item || !menu) return;
+    if (URL_CARDS[item.id]) {
+      setCardUrl("");
+      setMenu({ ...menu, urlFor: item });
+      return;
+    }
+    insertCard(item);
   }
 
   function onBodyKeyDown(e: KeyboardEvent<HTMLDivElement>) {
     typed(e);
-    if (!menu) {
+    if (!menu || menu.urlFor) {
       if (e.key === "/" && plusBlock.current) setFocus(true);
       return;
     }
@@ -278,31 +445,110 @@ export function PostEditor() {
     }
   }
 
-  function published(result: PublishResult) {
-    setStatus(result === "scheduled" ? "Scheduled" : "Published");
+  const liveUrl = status === "published" ? `/blog/${slug}` : postId ? `/blog/preview/${postId}` : null;
+
+  async function openPreview() {
+    if (!(await flush())) return;
+    if (!idRef.current) {
+      toast("Write something first, then preview it");
+      return;
+    }
+    setPreviewUrl(status === "published" ? `/blog/${slug}` : `/blog/preview/${idRef.current}`);
+  }
+
+  async function onPrimary(skipTkCheck = false) {
+    if (status === "published" || status === "scheduled") {
+      if (await flush()) toast(status === "published" ? "Post updated" : "Scheduled post updated");
+      return;
+    }
+    if (!title.trim()) {
+      toast("Add a title before publishing");
+      titleRef.current?.focus();
+      return;
+    }
+    if (tks.length > 0 && !skipTkCheck) {
+      setTkWarning(true);
+      return;
+    }
+    if (!(await flush()) || !idRef.current) return;
+    setPublishing(true);
+  }
+
+  function takeDown() {
+    const id = idRef.current;
+    if (!id) return;
+    setBusy(true);
+    startTransition(async () => {
+      if (!(await flush())) {
+        setBusy(false);
+        return;
+      }
+      const res = status === "published" ? await unpublishPost(id) : await unschedulePost(id);
+      setBusy(false);
+      if ("error" in res) {
+        toast(res.error);
+        return;
+      }
+      toast(status === "published" ? "Post unpublished" : "Post unscheduled");
+      setStatus("draft");
+      setPublishedAt(null);
+      setScheduledAt(null);
+      setPublishedEdit(null);
+    });
+  }
+
+  function published(result: PublishDone) {
+    if (result.status === "published") {
+      setStatus("published");
+      setPublishedAt(new Date());
+      setAutoSlug(false);
+      if (result.slug) setSlug(result.slug);
+    } else if (result.status === "scheduled") {
+      setStatus("scheduled");
+      setScheduledAt(result.scheduledAt ?? null);
+    }
+    if (result.emailed) setEmailed(true);
   }
 
   const chrome = cn("transition-opacity duration-200", focus && "pointer-events-none opacity-0");
+  const saveText = { idle: "", dirty: "unsaved", saving: "saving…", saved: "saved", error: "not saved" }[save];
+  const statusText =
+    status === "scheduled" && scheduledAt ? `Scheduled for ${dateTimeLabel(scheduledAt, tz)}` : STATUS_LABEL[status];
+  const coverCss = coverStyle(cover);
 
   return (
     <div className="relative min-h-full">
       <header className="sticky top-0 z-10 flex h-14 items-center gap-3 bg-[var(--o-canvas)]/80 px-4 backdrop-blur-sm md:px-6">
         <Link
           href="/app/site"
+          onClick={() => {
+            leaving.current = true;
+            void flush();
+          }}
           className="-ml-1.5 flex h-8 items-center gap-1 rounded-[9px] pr-2.5 pl-1.5 text-[13px] font-medium text-[var(--o-ink-2)] transition-colors hover:bg-[var(--o-hover)] hover:text-[var(--o-ink)]"
         >
           <CaretLeft size={14} weight="bold" />
           Posts
         </Link>
-        <span aria-live="polite" className={cn("min-w-0 truncate text-[13px] whitespace-nowrap text-[#8e9cac]", chrome)}>
-          {status} · {saving ? "saving…" : "saved"}
+        <span
+          aria-live="polite"
+          suppressHydrationWarning
+          className={cn("min-w-0 truncate text-[13px] whitespace-nowrap text-[#8e9cac]", save === "error" && "text-[var(--o-bad)]", chrome)}
+        >
+          {statusText}
+          {saveText && ` · ${saveText}`}
         </span>
         <div className={cn("ml-auto flex items-center gap-1.5", chrome)}>
-          <Button variant="quiet" size="app" onClick={() => setPreviewHtml(bodyRef.current?.innerHTML ?? DEFAULT_POST_BODY)}>
+          {(status === "published" || status === "scheduled") && (
+            <Button variant="quiet" size="app" disabled={busy} onClick={takeDown} className="max-sm:hidden">
+              {status === "published" ? "Unpublish" : "Unschedule"}
+            </Button>
+          )}
+          <Button variant="quiet" size="app" onClick={() => void openPreview()}>
             Preview
           </Button>
-          <Button variant="ink" size="app" className="rounded-full px-4" onClick={() => setPublishing(true)}>
-            {status === "Draft" ? "Publish" : "Update"}
+          <Button variant="ink" size="app" className="rounded-full px-4" onClick={() => void onPrimary()}>
+            {status === "published" || status === "scheduled" ? "Update" : "Publish"}
           </Button>
           <Button
             variant="quiet"
@@ -318,23 +564,37 @@ export function PostEditor() {
       </header>
 
       <div ref={columnRef} className="relative mx-auto max-w-[740px] px-6 pt-10 pb-40">
-        {feature ? (
-          <div className="group/feat relative mb-8 aspect-[16/7] overflow-hidden rounded-md bg-[linear-gradient(135deg,#fee9f6,#f6c6e4_45%,#e99ccb)]">
-            <span className="absolute bottom-3 left-4 font-sans text-[13px] text-[#c2298a]/70">Feature image</span>
-            <button
-              type="button"
-              onClick={() => setFeature(false)}
-              aria-label="Remove feature image"
-              className="absolute top-3 right-3 grid size-8 place-items-center rounded-full bg-white/90 text-[var(--o-ink-2)] opacity-0 shadow-border transition-opacity group-hover/feat:opacity-100 focus-visible:opacity-100"
-            >
-              <X size={14} />
-            </button>
+        {coverCss ? (
+          <div className="group/feat relative mb-8 aspect-[16/7] overflow-hidden rounded-md bg-cover bg-center" style={coverCss}>
+            <div className="absolute top-3 right-3 flex gap-1.5 opacity-0 transition-opacity group-hover/feat:opacity-100 focus-within:opacity-100">
+              <button
+                type="button"
+                onClick={() => setSettings(true)}
+                className="h-8 rounded-full bg-white/90 px-3 font-sans text-[13px] font-medium text-[var(--o-ink-2)] shadow-border hover:text-[var(--o-ink)]"
+              >
+                Change
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setCover(null);
+                  touch();
+                }}
+                aria-label="Remove feature image"
+                className="grid size-8 place-items-center rounded-full bg-white/90 text-[var(--o-ink-2)] shadow-border hover:text-[var(--o-ink)]"
+              >
+                <X size={14} />
+              </button>
+            </div>
           </div>
         ) : (
           <Button
             variant="quiet"
             size="sm"
-            onClick={() => setFeature(true)}
+            onClick={() => {
+              setCover(COVER_GRADIENTS[(postId ?? title).length % COVER_GRADIENTS.length]);
+              touch();
+            }}
             className={cn("-ml-2.5 mb-6 text-[13px] text-[var(--o-ink-3)]", chrome)}
           >
             <Plus size={14} />
@@ -348,6 +608,7 @@ export function PostEditor() {
           value={title}
           aria-label="Post title"
           placeholder="Post title"
+          autoFocus={!initial}
           onChange={(e) => {
             setTitle(e.target.value);
             dirty();
@@ -396,7 +657,7 @@ export function PostEditor() {
           onBlur={() => setPlusTop(null)}
           className={cn("min-h-[240px] font-serif text-[19px] leading-[30px] text-[#15171a] outline-none", POST_PROSE)}
           style={{ fontFamily: "Georgia, serif" }}
-          dangerouslySetInnerHTML={{ __html: DEFAULT_POST_BODY }}
+          dangerouslySetInnerHTML={{ __html: initialHtml }}
         />
 
         {tks.map((t) => (
@@ -431,14 +692,47 @@ export function PostEditor() {
             ref={menuRef}
             role="listbox"
             aria-label="Add a card"
-            onMouseDown={(e) => e.preventDefault()}
+            onMouseDown={(e) => {
+              if (!(e.target instanceof HTMLInputElement)) e.preventDefault();
+            }}
             className="absolute left-6 z-20 max-h-[420px] w-[312px] animate-pop overflow-y-auto rounded-lg border border-black/[0.06] bg-white py-1 font-sans shadow-md [--gap:0ms] md:w-[348px]"
             style={{ top: menu.top }}
           >
-            {flat.length === 0 ? (
+            {menu.urlFor ? (
+              <form
+                className="flex items-center gap-2 p-2"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  insertCard(menu.urlFor!, cardUrl);
+                }}
+              >
+                <span className="grid size-7 shrink-0 place-items-center rounded-[5px] border border-[#ebeef0] bg-white" style={{ color: menu.urlFor.color ?? "#394047" }}>
+                  <menu.urlFor.icon size={16} weight={menu.urlFor.color ? "fill" : "regular"} />
+                </span>
+                <input
+                  autoFocus
+                  type="url"
+                  value={cardUrl}
+                  onChange={(e) => setCardUrl(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape") {
+                      e.preventDefault();
+                      setMenu(null);
+                      bodyRef.current?.focus();
+                    }
+                  }}
+                  placeholder={URL_CARDS[menu.urlFor.id]}
+                  aria-label={URL_CARDS[menu.urlFor.id]}
+                  className="h-8 min-w-0 flex-1 rounded-md px-2 text-[13.5px] text-[#23292f] outline-none placeholder:text-[#aeb7c1]"
+                />
+                <button type="submit" className="h-7 rounded-md bg-[#15171a] px-2.5 text-[12px] font-semibold text-white disabled:opacity-40" disabled={!cardUrl.trim()}>
+                  Add
+                </button>
+              </form>
+            ) : flat.length === 0 ? (
               <p className="px-4 py-3 text-[13px] text-[#7c8b9a]">No cards match “/{menu.query}”</p>
             ) : (
-              options.map((section, si) => (
+              options_.map((section, si) => (
                 <div key={section.label} role="group" aria-label={section.label}>
                   <p
                     className={cn(
@@ -490,29 +784,96 @@ export function PostEditor() {
 
       {settings && (
         <PostSettings
+          postId={postId}
+          status={status}
+          title={title}
+          bodyHtml={() => bodyRef.current?.innerHTML ?? htmlRef.current}
+          slug={autoSlug ? slugify(title) || "untitled" : slug}
+          onSlug={(v) => {
+            setSlug(v);
+            setAutoSlug(false);
+            touch();
+          }}
+          domain={options.siteDomain}
+          publishedAt={publishedAt}
+          onPublishedAt={(v) => {
+            setPublishedEdit(v);
+            touch();
+          }}
+          tag={tag}
+          tags={options.tags}
+          onTag={(v) => {
+            setTag(v);
+            touch();
+          }}
           excerpt={excerpt}
           onExcerpt={(v) => {
             setExcerpt(v);
-            dirty();
+            touch();
+          }}
+          onTitle={(v) => {
+            setTitle(v);
+            touch();
+          }}
+          authorName={authorName}
+          onAuthor={(v) => {
+            setAuthorName(v);
+            touch();
+          }}
+          featured={featured}
+          onFeatured={(v) => {
+            setFeatured(v);
+            touch();
+          }}
+          cover={cover}
+          onCover={(v) => {
+            setCover(v);
+            touch();
+          }}
+          liveUrl={liveUrl}
+          onDeleted={() => {
+            version.current = savedVersion.current;
+            router.push("/app/site");
           }}
           onClose={() => setSettings(false)}
         />
       )}
 
-      {publishing && (
+      {publishing && postId && (
         <PublishFlow
+          postId={postId}
           title={title}
           excerpt={excerpt}
+          cover={cover}
+          authorName={authorName}
+          emailed={emailed}
+          options={options}
           onDone={published}
           onClose={() => setPublishing(false)}
-          onView={() => {
-            setPublishing(false);
-            setPreviewHtml(bodyRef.current?.innerHTML ?? DEFAULT_POST_BODY);
-          }}
         />
       )}
 
-      {previewHtml !== null && <PostPreview html={previewHtml} title={title} excerpt={excerpt} feature={feature} onClose={() => setPreviewHtml(null)} />}
+      {tkWarning && (
+        <ConfirmDialog
+          title="This post still has placeholders"
+          confirmLabel="Publish anyway"
+          onCancel={() => {
+            setTkWarning(false);
+            if (tks[0]) jumpToTk(tks[0]);
+          }}
+          onConfirm={() => {
+            setTkWarning(false);
+            void onPrimary(true);
+          }}
+        >
+          {tks.length === 1 ? "One spot is" : `${tks.length} spots are`} marked <b className="font-semibold text-[#c2298a]">TK</b>. Readers will see it as
+          written.
+        </ConfirmDialog>
+      )}
+
+      {previewUrl !== null && (
+        <PostPreview url={previewUrl} domain={options.siteDomain} slug={slug} published={status === "published"} onClose={() => setPreviewUrl(null)} />
+      )}
     </div>
   );
 }

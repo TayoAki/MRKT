@@ -5,10 +5,12 @@ import {
   ArrowsSplit,
   CaretDown,
   CaretLeft,
+  Check,
   Clock,
   DotsThree,
   EnvelopeSimple,
   Flag,
+  FlowArrow,
   Lightning,
   Plus,
   ShareNetwork,
@@ -19,25 +21,37 @@ import {
   type Icon,
 } from "@phosphor-icons/react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import {
   useCallback,
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
+  useTransition,
   type ChangeEvent,
   type CSSProperties,
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from "react";
+import type { AutomationTrigger, PersonStage } from "@/db/schema";
 import { cn } from "@/lib/cn";
 import { formatNumber } from "@/lib/format";
 import { MODULES, type ModuleId } from "@/lib/modules";
-import { WELCOME_FLOW, WELCOME_TRIGGER, type FlowStep, type FlowStepType } from "@/lib/mock/email";
+import { EmptyState, Panel } from "@/components/app/Panel";
 import { useToast } from "@/components/app/Toast";
 import { Button } from "@/components/ui/Button";
 import { StatusBadge } from "@/components/ui/parts";
 import {
+  createAutomationAction,
+  deleteAutomationAction,
+  saveAutomationAction,
+  setAutomationStatusAction,
+} from "@/app/app/email/automations/actions";
+import {
+  CHECKS,
+  fromSteps,
   insertStep,
   layoutFlow,
   listAt,
@@ -45,12 +59,25 @@ import {
   NEW_STEP,
   pathEnd,
   removeStep,
+  SOCIAL_AUDIENCES,
+  STAGE_NAMES,
+  statOf,
+  titleOf,
+  toSteps,
+  TRIGGER_TYPES,
+  triggerTitle,
   updateStep,
   waitLabel,
+  type ConditionCheck,
+  type FlowStep,
+  type FlowStepType,
   type LaidNode,
   type Place,
 } from "./automation-flow";
-import { useResetOnHide } from "./useDismiss";
+import { EMAIL_PROSE } from "./composer-content";
+import { ConfirmDialog } from "./Dialog";
+import type { AutomationsData, AutomationStats } from "./types";
+import { useDismiss, useResetOnHide } from "./useDismiss";
 
 type Look = { label: string; description: string; icon: Icon; module?: ModuleId; kicker: string };
 
@@ -58,43 +85,131 @@ const LOOKS: Record<FlowStepType, Look> = {
   email: { label: "Email", description: "Send an email", icon: EnvelopeSimple, module: "email", kicker: "Email" },
   wait: { label: "Wait", description: "Pause for a while", icon: Clock, kicker: "Wait" },
   condition: { label: "Condition", description: "Split the path in two", icon: ArrowsSplit, kicker: "If they" },
-  action: { label: "Action", description: "Tag or update the contact", icon: Lightning, kicker: "Then" },
-  crm: { label: "Add to CRM", description: "Create or update a lead", icon: AddressBook, module: "crm", kicker: "Then" },
+  action: { label: "Action", description: "Tag the contact or notify the team", icon: Lightning, kicker: "Then" },
+  crm: { label: "Add to CRM", description: "Move them to a CRM stage", icon: AddressBook, module: "crm", kicker: "Then" },
   social: { label: "Post to social", description: "Add to an ad audience", icon: ShareNetwork, module: "social", kicker: "Then" },
 };
 const TRIGGER_LOOK: Look = { label: "Trigger", description: "", icon: UserPlus, module: "crm", kicker: "When someone" };
 const PALETTE: FlowStepType[] = ["email", "wait", "condition", "action", "crm", "social"];
 
-const OPTIONS: Partial<Record<FlowStepType | "trigger", string[]>> = {
-  trigger: ["Submits the demo form", "Joins the newsletter", "Is tagged Customer", "Visits the pricing page twice"],
-  condition: ["Opened the welcome email", "Clicked a link in the last email", "Visited the pricing page", "Have the tag Customer"],
-  action: ["Add tag: Engaged", "Add tag: Customer", "Remove tag: Cold", "Notify the owner"],
-  crm: ["Add to CRM as Lead · Owner: Ana", "Move to stage: MQL", "Create a deal in Qualified"],
-  social: ["Add to retargeting audience", "Add to lookalike audience", "Queue a welcome post mention"],
-};
-
 const DROP_RADIUS = 90;
+
+const newId = () => crypto.randomUUID().replace(/-/g, "").slice(0, 10);
+
+type Patch = { name?: string; trigger?: AutomationTrigger; steps?: ReturnType<typeof toSteps> };
 
 /**
  * Automation canvas (SITE_SPEC 7.6), after MailCheap: dot background, a palette to drag or click steps
  * from, a vertical flow of fixed-size cards with wait pills, Yes/No branches, `+` inserts and end pills,
  * and a settings panel for the selected step. Esc deselects.
  */
-export function AutomationCanvas() {
+export function AutomationCanvas({ data }: { data: AutomationsData }) {
+  if (!data.current) return <NoAutomations />;
+  return <Canvas data={data} current={data.current} />;
+}
+
+function NoAutomations() {
+  const router = useRouter();
   const { toast } = useToast();
-  const [name, setName] = useState("Welcome series");
-  const [on, setOn] = useState(true);
-  const [flow, setFlow] = useState<FlowStep[]>(WELCOME_FLOW);
-  const [trigger, setTrigger] = useState(WELCOME_TRIGGER.title);
+  const [pending, start] = useTransition();
+  const create = () =>
+    start(async () => {
+      const res = await createAutomationAction();
+      if ("error" in res) return toast(res.error);
+      router.push(`/app/email/automations?id=${res.id}`);
+    });
+  return (
+    <div className="px-6 pb-8">
+      <header className="flex h-16 items-center gap-3">
+        <Link href="/app/email" aria-label="Back to campaigns" className="grid size-8 place-items-center rounded-[9px] text-[var(--o-ink-2)] hover:bg-[var(--o-hover)]">
+          <CaretLeft size={16} weight="bold" />
+        </Link>
+        <h1 className="text-lg font-semibold tracking-[-0.01em]">Automations</h1>
+      </header>
+      <Panel className="mx-auto max-w-2xl">
+        <EmptyState
+          icon={<FlowArrow />}
+          title="No automations yet"
+          action={
+            <Button variant="ink" size="app" onClick={create} disabled={pending}>
+              <Plus weight="bold" />
+              New automation
+            </Button>
+          }
+        >
+          Send a welcome series when someone subscribes, or follow up when they’re tagged or change stage.
+        </EmptyState>
+      </Panel>
+    </div>
+  );
+}
+
+function Canvas({ data, current }: { data: AutomationsData; current: NonNullable<AutomationsData["current"]> }) {
+  const { toast } = useToast();
+  const router = useRouter();
+  const stats = data.stats;
+  const [name, setName] = useState(current.name);
+  const [on, setOn] = useState(current.status === "on");
+  const [flow, setFlow] = useState<FlowStep[]>(() => fromSteps(current.steps));
+  const [trigger, setTrigger] = useState<AutomationTrigger>(current.trigger);
   const [selected, setSelected] = useState<string | null>(null);
   const [inserting, setInserting] = useState<string | null>(null);
   const [drag, setDrag] = useState<{ type: FlowStepType; x: number; y: number; over: string | null } | null>(null);
   const [narrow, setNarrow] = useState(false);
-  const seq = useRef(0);
+  const [saveState, setSaveState] = useState<"saved" | "saving" | "error">("saved");
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [pending, start] = useTransition();
   const scrollRef = useRef<HTMLDivElement>(null);
   const suppressClick = useRef(false);
+  const pendingPatch = useRef<Patch>({});
+  const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const savedSteps = useRef(JSON.stringify(toSteps(fromSteps(current.steps))));
 
-  const layout = useMemo(() => layoutFlow(flow), [flow]);
+  const flush = useCallback(async () => {
+    if (saveTimer.current) clearTimeout(saveTimer.current);
+    saveTimer.current = null;
+    const patch = pendingPatch.current;
+    if (!Object.keys(patch).length) return true;
+    pendingPatch.current = {};
+    const res = await saveAutomationAction(current.id, patch);
+    if ("error" in res) {
+      setSaveState("error");
+      toast(res.error);
+      return false;
+    }
+    setSaveState(Object.keys(pendingPatch.current).length ? "saving" : "saved");
+    return true;
+  }, [current.id, toast]);
+
+  const persist = useCallback(
+    (patch: Patch, delay = 600) => {
+      Object.assign(pendingPatch.current, patch);
+      setSaveState("saving");
+      if (saveTimer.current) clearTimeout(saveTimer.current);
+      saveTimer.current = setTimeout(() => void flush(), delay);
+    },
+    [flush],
+  );
+
+  // Every flow edit (insert, move, delete, settings) is saved.
+  useEffect(() => {
+    const steps = toSteps(flow);
+    const json = JSON.stringify(steps);
+    if (json === savedSteps.current) return;
+    savedSteps.current = json;
+    persist({ steps });
+  }, [flow, persist]);
+
+  // Save what's pending when leaving the page.
+  useEffect(
+    () => () => {
+      if (saveTimer.current) clearTimeout(saveTimer.current);
+      if (Object.keys(pendingPatch.current).length) void saveAutomationAction(current.id, pendingPatch.current);
+    },
+    [current.id],
+  );
+
+  const layout = useMemo(() => layoutFlow(flow, stats.ends), [flow, stats.ends]);
 
   useResetOnHide(() => {
     setSelected(null);
@@ -142,8 +257,7 @@ export function AutomationCanvas() {
   }, []);
 
   function insertAt(list: string, index: number, type: FlowStepType) {
-    seq.current += 1;
-    const id = `n${seq.current}`;
+    const id = newId();
     const base = NEW_STEP[type];
     const step: FlowStep = { ...base, id, yes: base.yes ? [] : undefined, no: base.no ? [] : undefined };
     setFlow((f) => insertStep(f, list, index, step));
@@ -216,10 +330,45 @@ export function AutomationCanvas() {
     setFlow((f) => updateStep(f, id, p));
   }
 
-  function remove(id: string) {
+  function removeOne(id: string) {
     setFlow((f) => removeStep(f, id));
     setSelected(null);
     toast("Step removed");
+  }
+
+  function toggle() {
+    start(async () => {
+      if (!(await flush())) return;
+      const next = !on;
+      setOn(next);
+      const res = await setAutomationStatusAction(current.id, next);
+      if ("error" in res) {
+        setOn(!next);
+        toast(res.error);
+        return;
+      }
+      toast(next ? "Automation turned on" : "Automation turned off");
+    });
+  }
+
+  function createNew() {
+    start(async () => {
+      await flush();
+      const res = await createAutomationAction();
+      if ("error" in res) return toast(res.error);
+      router.push(`/app/email/automations?id=${res.id}`);
+    });
+  }
+
+  function remove() {
+    start(async () => {
+      pendingPatch.current = {};
+      const res = await deleteAutomationAction(current.id);
+      setConfirmDelete(false);
+      if ("error" in res) return toast(res.error);
+      toast("Automation deleted");
+      router.push("/app/email/automations");
+    });
   }
 
   const padT = narrow ? 92 : 40;
@@ -243,34 +392,38 @@ export function AutomationCanvas() {
         </Link>
         <input
           value={name}
-          onChange={(e) => setName(e.target.value)}
-          onBlur={() => !name.trim() && setName("Untitled automation")}
+          onChange={(e) => {
+            setName(e.target.value);
+            if (e.target.value.trim()) persist({ name: e.target.value.trim() });
+          }}
+          onBlur={() => {
+            if (!name.trim()) {
+              setName("Untitled automation");
+              persist({ name: "Untitled automation" }, 0);
+            }
+          }}
           aria-label="Automation name"
           spellCheck={false}
+          maxLength={120}
           className="max-w-[40vw] min-w-[4ch] truncate rounded-md bg-transparent px-1 text-lg font-semibold tracking-[-0.01em] text-[var(--o-ink)] outline-none [field-sizing:content] hover:bg-[var(--o-hover)] focus:bg-white focus:shadow-[inset_0_0_0_1px_var(--o-line-2)]"
         />
+        <Switcher list={data.list} currentId={current.id} onNew={createNew} pending={pending} />
         <StatusBadge tone={on ? "good" : "neutral"} pulse={on}>
           {on ? "On" : "Off"}
         </StatusBadge>
+        <span aria-live="polite" className={cn("hidden text-xs lg:block", saveState === "error" ? "text-[var(--o-warn)]" : "text-[var(--o-ink-3)]")}>
+          {saveState === "saving" ? "Saving…" : saveState === "error" ? "Not saved" : "Saved"}
+        </span>
         <div className="ml-auto flex items-center gap-1.5 md:gap-2">
-          <Button variant="quiet" size="app" href="/app/crm" className="max-sm:hidden">
+          <Button variant="quiet" size="app" href="/app/crm" className="max-sm:hidden" title="People in this automation right now">
             <UsersThree />
             People
-            <span className="font-normal text-[var(--o-ink-3)] tabular-nums">{formatNumber(WELCOME_TRIGGER.entered)}</span>
+            <span className="font-normal text-[var(--o-ink-3)] tabular-nums">{formatNumber(stats.inFlow)}</span>
           </Button>
-          <Button
-            variant={on ? "raised" : "ink"}
-            size="app"
-            onClick={() => {
-              setOn((v) => !v);
-              toast(on ? "Automation turned off" : "Automation turned on");
-            }}
-          >
+          <Button variant={on ? "raised" : "ink"} size="app" onClick={toggle} disabled={pending}>
             {on ? "Turn off" : "Turn on"}
           </Button>
-          <Button variant="quiet" size="icon" aria-label="More actions">
-            <DotsThree size={18} weight="bold" />
-          </Button>
+          <MoreMenu onNew={createNew} onDelete={() => setConfirmDelete(true)} />
         </div>
       </header>
 
@@ -312,7 +465,8 @@ export function AutomationCanvas() {
                   key={n.id}
                   node={n}
                   left={originX + n.x - n.w / 2}
-                  trigger={trigger}
+                  trigger={triggerTitle(trigger)}
+                  stats={stats}
                   selected={selected === n.id}
                   onSelect={() => select(n.id)}
                 />
@@ -363,9 +517,14 @@ export function AutomationCanvas() {
             key={selectedNode.id}
             node={selectedNode}
             trigger={trigger}
-            onTrigger={setTrigger}
+            onTrigger={(t) => {
+              setTrigger(t);
+              persist({ trigger: t });
+            }}
+            stats={stats}
+            tags={data.tags}
             onPatch={(p) => selectedNode.step && patch(selectedNode.step.id, p)}
-            onRemove={() => selectedNode.step && remove(selectedNode.step.id)}
+            onRemove={() => selectedNode.step && removeOne(selectedNode.step.id)}
             onClose={() => setSelected(null)}
           />
         )}
@@ -384,6 +543,102 @@ export function AutomationCanvas() {
             })()}
           </span>
           <span className="text-[13px] font-medium">{LOOKS[drag.type].label}</span>
+        </div>
+      )}
+
+      {confirmDelete && (
+        <ConfirmDialog title="Delete this automation?" confirmLabel="Delete" danger pending={pending} onConfirm={remove} onClose={() => setConfirmDelete(false)}>
+          “{name}” and its history are deleted. {stats.inFlow > 0 ? `${formatNumber(stats.inFlow)} people in it now stop getting its emails.` : ""}
+        </ConfirmDialog>
+      )}
+    </div>
+  );
+}
+
+/** Name-side switcher: every automation, plus "New automation". */
+function Switcher({ list, currentId, onNew, pending }: { list: AutomationsData["list"]; currentId: string; onNew: () => void; pending: boolean }) {
+  const [open, setOpen] = useState(false);
+  const ref = useRef<HTMLDivElement>(null);
+  const close = useCallback(() => setOpen(false), []);
+  useDismiss(open, [ref], close);
+  return (
+    <div ref={ref} className="relative -ml-1">
+      <button
+        type="button"
+        aria-label="Switch automation"
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+        className={cn("grid size-7 place-items-center rounded-md text-[var(--o-ink-3)] hover:bg-[var(--o-hover)] hover:text-[var(--o-ink)]", open && "bg-[var(--o-hover)]")}
+      >
+        <CaretDown size={14} weight="bold" />
+      </button>
+      {open && (
+        <div role="menu" className="absolute top-full left-0 z-30 mt-1 w-64 animate-pop rounded-[12px] bg-[var(--o-float-face)] p-1 shadow-[var(--sh-o-menu)] backdrop-blur-[24px] [--gap:0ms]">
+          <p className="px-2 pt-1 pb-1 text-xs text-[var(--o-ink-3)]">Automations</p>
+          {list.map((a) => (
+            <Link
+              key={a.id}
+              href={`/app/email/automations?id=${a.id}`}
+              role="menuitem"
+              onClick={close}
+              className="flex h-8 items-center gap-2 rounded-[7px] px-2 text-[13px] text-[var(--o-ink)] hover:bg-[var(--o-hover)]"
+            >
+              <span className={cn("size-1.5 shrink-0 rounded-full", a.status === "on" ? "bg-[#00bb7f]" : "bg-[#9f9fa9]")} />
+              <span className="min-w-0 flex-1 truncate">{a.name}</span>
+              {a.id === currentId && <Check size={13} className="text-[var(--o-ink-3)]" />}
+            </Link>
+          ))}
+          <div className="my-1 h-px bg-[var(--o-line)]" />
+          <button
+            type="button"
+            role="menuitem"
+            disabled={pending}
+            onClick={() => {
+              close();
+              onNew();
+            }}
+            className="flex h-8 w-full items-center gap-2 rounded-[7px] px-2 text-left text-[13px] text-[var(--o-ink)] hover:bg-[var(--o-hover)] disabled:opacity-50"
+          >
+            <Plus size={14} />
+            New automation
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function MoreMenu({ onNew, onDelete }: { onNew: () => void; onDelete: () => void }) {
+  const [open, setOpen] = useState(false);
+  const ref = useRef<HTMLDivElement>(null);
+  const close = useCallback(() => setOpen(false), []);
+  useDismiss(open, [ref], close);
+  const items = [
+    { label: "New automation", icon: Plus, run: onNew },
+    { label: "Delete automation", icon: Trash, run: onDelete, danger: true },
+  ];
+  return (
+    <div ref={ref} className="relative">
+      <Button variant="quiet" size="icon" aria-label="More actions" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
+        <DotsThree size={18} weight="bold" />
+      </Button>
+      {open && (
+        <div role="menu" className="absolute top-full right-0 z-30 mt-1 w-48 animate-pop rounded-[12px] bg-[var(--o-float-face)] p-1 shadow-[var(--sh-o-menu)] backdrop-blur-[24px] [--gap:0ms]">
+          {items.map((it) => (
+            <button
+              key={it.label}
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                close();
+                it.run();
+              }}
+              className={cn("flex h-8 w-full items-center gap-2 rounded-[7px] px-2 text-left text-[13px] hover:bg-[var(--o-hover)]", it.danger ? "text-[var(--o-bad)]" : "text-[var(--o-ink)]")}
+            >
+              <it.icon size={15} />
+              {it.label}
+            </button>
+          ))}
         </div>
       )}
     </div>
@@ -406,12 +661,14 @@ function FlowNode({
   node,
   left,
   trigger,
+  stats,
   selected,
   onSelect,
 }: {
   node: LaidNode;
   left: number;
   trigger: string;
+  stats: AutomationStats;
   selected: boolean;
   onSelect: () => void;
 }) {
@@ -459,7 +716,7 @@ function FlowNode({
   const isTrigger = node.kind === "trigger";
   const look = isTrigger ? TRIGGER_LOOK : LOOKS[node.kind as FlowStepType];
   const kicker = isTrigger ? look.kicker : node.kind === "email" ? node.kicker : look.kicker;
-  const title = isTrigger ? trigger : node.step?.title;
+  const title = isTrigger ? trigger : node.step ? titleOf(node.step) : "";
 
   return (
     <button
@@ -489,10 +746,10 @@ function FlowNode({
               <span className="absolute inline-flex size-full animate-ping rounded-full bg-[#00bb7f] opacity-60" />
               <span className="relative inline-flex size-2 rounded-full bg-[#00bb7f]" />
             </span>
-            {formatNumber(WELCOME_TRIGGER.entered)} entered
+            {formatNumber(stats.entered)} entered
           </>
         ) : (
-          node.step?.stat
+          node.step && statOf(node.step, stats)
         )}
       </span>
     </button>
@@ -584,18 +841,29 @@ function Field({ label, children }: { label: string; children: ReactNode }) {
   );
 }
 
-function Select({ value, options, onChange, label }: { value: string; options: string[]; onChange: (v: string) => void; label?: string }) {
-  const all = options.includes(value) ? options : [value, ...options];
+function Select<T extends string>({
+  value,
+  options,
+  onChange,
+  label,
+}: {
+  value: T;
+  options: { value: T; label: string }[];
+  onChange: (v: T) => void;
+  label?: string;
+}) {
   return (
     <span className="relative block">
       <select
         aria-label={label}
         value={value}
-        onChange={(e: ChangeEvent<HTMLSelectElement>) => onChange(e.target.value)}
+        onChange={(e: ChangeEvent<HTMLSelectElement>) => onChange(e.target.value as T)}
         className={cn(FIELD, "cursor-pointer appearance-none pr-8")}
       >
-        {all.map((o) => (
-          <option key={o}>{o}</option>
+        {options.map((o) => (
+          <option key={o.value} value={o.value}>
+            {o.label}
+          </option>
         ))}
       </select>
       <CaretDown size={13} className="pointer-events-none absolute top-1/2 right-2.5 -translate-y-1/2 text-[var(--o-ink-3)]" />
@@ -603,17 +871,60 @@ function Select({ value, options, onChange, label }: { value: string; options: s
   );
 }
 
+const STAGE_OPTIONS = (Object.keys(STAGE_NAMES) as PersonStage[]).map((s) => ({ value: s, label: STAGE_NAMES[s] }));
+
+/** Tag input with the workspace's tags as suggestions. */
+function TagInput({ value, tags, onChange, placeholder = "Tag name" }: { value: string; tags: string[]; onChange: (v: string) => void; placeholder?: string }) {
+  const listId = `tags-${useId().replace(/:/g, "")}`;
+  return (
+    <>
+      <input className={FIELD} value={value} list={listId} maxLength={60} placeholder={placeholder} onChange={(e) => onChange(e.target.value)} />
+      <datalist id={listId}>
+        {tags.map((t) => (
+          <option key={t} value={t} />
+        ))}
+      </datalist>
+    </>
+  );
+}
+
+/** A small body editor for automation emails: paragraphs, links pasted as text, merge tags typed as {{first_name}}. */
+function MiniEditor({ initial, onChange }: { initial: string; onChange: (html: string) => void }) {
+  const [html] = useState(initial);
+  return (
+    <div
+      role="textbox"
+      aria-multiline="true"
+      aria-label="Email body"
+      contentEditable
+      suppressContentEditableWarning
+      onFocus={() => document.execCommand("defaultParagraphSeparator", false, "p")}
+      onInput={(e) => onChange((e.currentTarget as HTMLDivElement).innerHTML)}
+      className={cn(
+        "min-h-40 rounded-[9px] bg-[var(--o-field)] px-3 py-1 text-[13px] leading-5 text-[var(--o-ink)] shadow-[inset_0_0_0_1px_var(--o-line-2)] outline-none focus:shadow-[inset_0_0_0_1px_var(--o-accent),0_0_0_3px_var(--o-accent-tint)]",
+        EMAIL_PROSE,
+        "[&_p]:my-2 [&_[data-merge]]:text-[12px]",
+      )}
+      dangerouslySetInnerHTML={{ __html: html }}
+    />
+  );
+}
+
 function StepPanel({
   node,
   trigger,
   onTrigger,
+  stats,
+  tags,
   onPatch,
   onRemove,
   onClose,
 }: {
   node: LaidNode;
-  trigger: string;
-  onTrigger: (v: string) => void;
+  trigger: AutomationTrigger;
+  onTrigger: (t: AutomationTrigger) => void;
+  stats: AutomationStats;
+  tags: string[];
   onPatch: (p: Partial<FlowStep>) => void;
   onRemove: () => void;
   onClose: () => void;
@@ -622,7 +933,9 @@ function StepPanel({
   const isTrigger = node.kind === "trigger";
   const look = isTrigger ? TRIGGER_LOOK : LOOKS[node.kind as FlowStepType];
   const kicker = isTrigger ? "Trigger" : node.kind === "email" ? node.kicker : look.label;
-  const title = isTrigger ? trigger : node.kind === "wait" && step ? waitLabel(step) : step?.title || "Untitled";
+  const title = isTrigger ? triggerTitle(trigger) : step ? titleOf(step) : "Untitled";
+  const st = step ? stats.steps[step.id] : undefined;
+  const pct = (n: number, d: number) => (d ? `${Math.round((n / d) * 100)}%` : "—");
 
   return (
     <aside
@@ -650,30 +963,85 @@ function StepPanel({
         {isTrigger && (
           <>
             <Field label="Starts when someone">
-              <Select value={trigger} options={OPTIONS.trigger!} onChange={onTrigger} />
+              <Select
+                value={trigger.type}
+                options={TRIGGER_TYPES.map((t) => ({ value: t.id, label: t.label }))}
+                onChange={(type) =>
+                  onTrigger(
+                    type === "tag_added"
+                      ? { type, tag: tags[0] ?? "" }
+                      : type === "stage_changed"
+                        ? { type, stage: "customer" }
+                        : type === "form_submitted"
+                          ? { type }
+                          : { type: "subscribed" },
+                  )
+                }
+              />
             </Field>
-            <Stats rows={[["Entered", formatNumber(WELCOME_TRIGGER.entered)], ["In progress", "41"], ["Finished", "1,243"]]} />
+            {trigger.type === "tag_added" && (
+              <Field label="Tag">
+                <TagInput value={trigger.tag} tags={tags} onChange={(tag) => onTrigger({ type: "tag_added", tag })} />
+              </Field>
+            )}
+            {trigger.type === "stage_changed" && (
+              <Field label="Stage">
+                <Select value={trigger.stage} options={STAGE_OPTIONS} onChange={(stage) => onTrigger({ type: "stage_changed", stage })} />
+              </Field>
+            )}
+            {trigger.type === "form_submitted" && (
+              <Field label="Form (optional)">
+                <input
+                  className={FIELD}
+                  value={trigger.form ?? ""}
+                  maxLength={80}
+                  placeholder="Any form"
+                  onChange={(e) => onTrigger({ type: "form_submitted", form: e.target.value || undefined })}
+                />
+              </Field>
+            )}
+            <p className="text-xs leading-5 text-[var(--o-ink-3)]">People who are already in this automation don’t start it again until they finish.</p>
+            <Stats
+              rows={[
+                ["Entered", formatNumber(stats.entered)],
+                ["In the flow now", formatNumber(stats.inFlow)],
+                ["Finished", formatNumber(stats.finished)],
+                ...(stats.exited ? ([["Left (unsubscribed)", formatNumber(stats.exited)]] as [string, string][]) : []),
+                ...(stats.failed ? ([["Stopped with an error", formatNumber(stats.failed)]] as [string, string][]) : []),
+              ]}
+            />
           </>
         )}
 
         {step?.type === "email" && (
           <>
             <Field label="Subject">
-              <input className={FIELD} value={step.title} placeholder="Write a subject" onChange={(e) => onPatch({ title: e.target.value })} />
+              <input className={FIELD} value={step.subject ?? ""} maxLength={200} placeholder="Write a subject" onChange={(e) => onPatch({ subject: e.target.value })} />
             </Field>
             <Field label="Preview text">
               <input
                 className={FIELD}
                 value={step.preview ?? ""}
+                maxLength={300}
                 placeholder="Shown after the subject in inboxes"
                 onChange={(e) => onPatch({ preview: e.target.value })}
               />
             </Field>
-            <Button variant="raised" size="app" href="/app/email/compose" className="w-full">
-              <EnvelopeSimple />
-              Edit the email
-            </Button>
-            {step.stat && <Stats rows={[["Result", step.stat]]} />}
+            <div>
+              <span className="mb-1.5 block text-xs font-medium text-[var(--o-ink-2)]">Email</span>
+              <MiniEditor initial={step.body ?? ""} onChange={(body) => onPatch({ body })} />
+              <p className="mt-1.5 text-xs text-[var(--o-ink-3)]">
+                Personalize with <code className="font-mono">{"{{first_name}}"}</code>. A footer with the unsubscribe link is added.
+              </p>
+            </div>
+            {!step.subject?.trim() && <p className="text-xs text-[var(--o-warn)]">Without a subject this email is skipped.</p>}
+            <Stats
+              rows={[
+                ["Sent", formatNumber(st?.sent ?? 0)],
+                ["Opened", st?.sent ? `${formatNumber(st.opened ?? 0)} · ${pct(st.opened ?? 0, st.sent)}` : "—"],
+                ["Clicked", st?.sent ? `${formatNumber(st.clicked ?? 0)} · ${pct(st.clicked ?? 0, st.sent)}` : "—"],
+              ]}
+            />
           </>
         )}
 
@@ -683,33 +1051,85 @@ function StepPanel({
               <input
                 type="number"
                 min={1}
-                max={step.unit === "hours" ? 72 : 90}
+                max={365}
                 className={cn(FIELD, "tabular-nums")}
                 value={step.amount ?? 1}
-                onChange={(e) => onPatch({ amount: Math.max(1, Math.min(90, Number(e.target.value) || 1)) })}
+                onChange={(e) => onPatch({ amount: Math.max(1, Math.min(365, Math.round(Number(e.target.value)) || 1)) })}
               />
             </Field>
             <Field label="Unit">
               <Select
-                value={step.unit === "hours" ? "Hours" : "Days"}
-                options={["Hours", "Days"]}
-                onChange={(v) => onPatch({ unit: v === "Hours" ? "hours" : "days" })}
+                value={step.unit ?? "days"}
+                options={[
+                  { value: "minutes", label: "Minutes" },
+                  { value: "hours", label: "Hours" },
+                  { value: "days", label: "Days" },
+                ]}
+                onChange={(unit) => onPatch({ unit })}
               />
             </Field>
           </div>
         )}
 
-        {step && (step.type === "condition" || step.type === "action" || step.type === "crm" || step.type === "social") && (
+        {step?.type === "condition" && (
           <>
-            <Field label={step.type === "condition" ? "If they" : "Then"}>
-              <Select value={step.title} options={OPTIONS[step.type]!} onChange={(v) => onPatch({ title: v })} />
+            <Field label="If they">
+              <Select<ConditionCheck> value={step.check ?? "opened_previous"} options={CHECKS.map((c) => ({ value: c.id, label: c.label }))} onChange={(check) => onPatch({ check })} />
             </Field>
-            {step.type === "condition" && (
-              <p className="text-xs leading-5 text-[var(--o-ink-3)]">
-                Checked when someone reaches this step. Yes goes left, No goes right.
-              </p>
+            {step.check === "has_tag" && (
+              <Field label="Tag">
+                <TagInput value={step.tag ?? ""} tags={tags} onChange={(tag) => onPatch({ tag })} />
+              </Field>
             )}
-            {step.stat && <Stats rows={[["Result", step.stat]]} />}
+            <p className="text-xs leading-5 text-[var(--o-ink-3)]">
+              Checked when someone reaches this step{step.check === "opened_previous" || step.check === "clicked_previous" ? ", against the last email this automation sent them" : ""}. Yes goes left, No goes
+              right.
+            </p>
+            <Stats rows={[["Yes", formatNumber(st?.yes ?? 0)], ["No", formatNumber(st?.no ?? 0)]]} />
+          </>
+        )}
+
+        {step?.type === "action" && (
+          <>
+            <Field label="Then">
+              <Select
+                value={step.action ?? "add_tag"}
+                options={[
+                  { value: "add_tag", label: "Add a tag" },
+                  { value: "notify", label: "Notify the team" },
+                ]}
+                onChange={(action) => onPatch(action === "notify" ? { action, message: step.message ?? "" } : { action, tag: step.tag ?? "Engaged" })}
+              />
+            </Field>
+            {step.action === "notify" ? (
+              <Field label="Message">
+                <input className={FIELD} value={step.message ?? ""} maxLength={300} placeholder="Shows on the home timeline" onChange={(e) => onPatch({ message: e.target.value })} />
+              </Field>
+            ) : (
+              <Field label="Tag">
+                <TagInput value={step.tag ?? ""} tags={tags} onChange={(tag) => onPatch({ tag })} />
+              </Field>
+            )}
+            <Stats rows={[["Reached", formatNumber(st?.reached ?? 0)]]} />
+          </>
+        )}
+
+        {step?.type === "crm" && (
+          <>
+            <Field label="Move to stage">
+              <Select value={step.stage ?? "mql"} options={STAGE_OPTIONS} onChange={(stage) => onPatch({ stage })} />
+            </Field>
+            <Stats rows={[["Moved", formatNumber(st?.reached ?? 0)]]} />
+          </>
+        )}
+
+        {step?.type === "social" && (
+          <>
+            <Field label="Then">
+              <Select value={step.tag ?? "Retarget"} options={SOCIAL_AUDIENCES.map((a) => ({ value: a.tag, label: a.label }))} onChange={(tag) => onPatch({ tag })} />
+            </Field>
+            <p className="text-xs leading-5 text-[var(--o-ink-3)]">Tags them “{step.tag ?? "Retarget"}” in CRM, so the audience can be exported for ads.</p>
+            <Stats rows={[["Added", formatNumber(st?.reached ?? 0)]]} />
           </>
         )}
       </div>

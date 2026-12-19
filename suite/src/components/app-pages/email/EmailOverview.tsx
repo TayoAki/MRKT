@@ -4,12 +4,14 @@ import { Plus, UploadSimple } from "@phosphor-icons/react";
 import { useState, type CSSProperties } from "react";
 import { cn } from "@/lib/cn";
 import { formatNumber } from "@/lib/format";
-import { EMAIL_PERIODS, type EmailPeriod } from "@/lib/mock/email";
 import { PageHead, Panel } from "@/components/app/Panel";
 import { AreaChart } from "@/components/charts/AreaChart";
 import { Button } from "@/components/ui/Button";
 import { Seg } from "@/components/ui/Seg";
 import { SendsChart } from "./SendsChart";
+import type { EmailOverviewData } from "./types";
+
+type EmailPeriod = "7d" | "30d";
 
 const PERIODS = [
   { value: "7d" as const, label: "7 days" },
@@ -24,22 +26,23 @@ const RING_ON_TOP =
  * Email overview (SITE_SPEC 7.4): MailCheap's hairline KPI strip over the subscribers chart, then the
  * emails-per-day bars with the previous period ghosted behind. The period switch drives both.
  */
-export function EmailOverview() {
+export function EmailOverview({ data: overview }: { data: EmailOverviewData }) {
   const [period, setPeriod] = useState<EmailPeriod>("30d");
-  const data = EMAIL_PERIODS[period];
+  const data = overview.periods[period];
   const { subscribers, sent } = data;
   const floor = subscribers.floor;
+  const gained = subscribers.gained;
 
   return (
     <>
       <PageHead
         module="email"
         title="Campaigns"
-        description="Northwind Weekly · 4,312 active subscribers"
+        description={`${overview.newsletterName} · ${formatNumber(overview.subscribers)} active subscriber${overview.subscribers === 1 ? "" : "s"}`}
         actions={
           <>
             <Seg options={PERIODS} value={period} onChange={setPeriod} ariaLabel="Period" />
-            <Button variant="raised" size="app">
+            <Button variant="raised" size="app" href="/app/crm">
               <UploadSimple />
               Import contacts
             </Button>
@@ -57,7 +60,7 @@ export function EmailOverview() {
             <div key={k.label} className="flex min-w-0 flex-col gap-1 bg-white px-4 py-3.5 sm:px-5">
               <dt className="truncate text-xs text-[var(--o-ink-3)]">{k.label}</dt>
               <dd className="text-lg font-semibold tracking-tight text-[var(--o-ink)] tabular-nums">{k.value}</dd>
-              <dd className={cn("text-xs tabular-nums", k.good ? "text-[#009767]" : "text-[#e40014]")}>{k.change}</dd>
+              <dd className={cn("text-xs tabular-nums", k.good === null ? "text-[var(--o-ink-3)]" : k.good ? "text-[#009767]" : "text-[#e40014]")}>{k.change}</dd>
             </div>
           ))}
         </dl>
@@ -68,8 +71,9 @@ export function EmailOverview() {
               <p className="text-xs text-[var(--o-ink-3)]">Subscribers</p>
               <p className="mt-1 flex flex-wrap items-baseline gap-x-3">
                 <span className="text-4xl font-semibold tracking-tight tabular-nums">{formatNumber(subscribers.total)}</span>
-                <span className="text-[13px] text-[#009767] tabular-nums">
-                  +{formatNumber(subscribers.gained)} in {data.span}
+                <span className={cn("text-[13px] tabular-nums", gained > 0 ? "text-[#009767]" : gained < 0 ? "text-[#e40014]" : "text-[var(--o-ink-3)]")}>
+                  {gained >= 0 ? "+" : "−"}
+                  {formatNumber(Math.abs(gained))} in {data.span}
                 </span>
               </p>
             </div>

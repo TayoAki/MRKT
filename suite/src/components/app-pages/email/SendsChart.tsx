@@ -4,7 +4,7 @@ import { useState, type CSSProperties, type PointerEvent } from "react";
 import { cn } from "@/lib/cn";
 import { formatNumber } from "@/lib/format";
 import { niceMax } from "@/components/charts/scale";
-import type { SeriesPoint } from "@/lib/mock/email";
+import type { SeriesPoint } from "./types";
 
 const TICKS = 3;
 
@@ -26,7 +26,8 @@ export function SendsChart({
 }) {
   const [hover, setHover] = useState<number | null>(null);
   const n = current.length;
-  const max = niceMax(Math.max(...current, ...previous), TICKS);
+  // At least one email per tick, so small counts never show fractional gridlines.
+  const max = Math.max(TICKS, niceMax(Math.max(...current, ...previous), TICKS));
   const ticks = Array.from({ length: TICKS + 1 }, (_, i) => (max / TICKS) * i);
   const widest = ticks.map((t) => formatNumber(t)).reduce((a, b) => (b.length > a.length ? b : a), "");
   const pct = (v: number) => `${(v / max) * 100}%`;

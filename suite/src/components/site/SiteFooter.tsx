@@ -73,7 +73,7 @@ export function SiteFooter() {
         </div>
         <div className="mt-12 flex flex-wrap items-center justify-between gap-3 border-t border-white/10 pt-6 text-xs text-white/50">
           <span>© 2026 MRKT</span>
-          <span>Made with six open-source projects</span>
+          <span>Inspired by six open-source projects</span>
         </div>
       </div>
       <div

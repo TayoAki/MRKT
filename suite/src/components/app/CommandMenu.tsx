@@ -2,18 +2,22 @@
 
 import {
   ArrowRight,
+  Article,
   CalendarPlus,
+  Gear,
   MagnifyingGlass,
   NotePencil,
   PaperPlaneTilt,
   UserPlus,
+  X,
   type Icon,
 } from "@phosphor-icons/react";
 import { useRouter } from "next/navigation";
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { searchRecords } from "@/app/app/search-actions";
 import { cn } from "@/lib/cn";
-import { PEOPLE, companyById, fullName } from "@/lib/mock/crm";
 import { Avatar, Kbd } from "@/components/ui/parts";
+import type { RecordHit } from "@/server/platform/search";
 import { NAV_ITEMS } from "./nav";
 import { NavIcon } from "./NavIcon";
 
@@ -21,14 +25,20 @@ type MenuCtx = { open: (group?: "create") => void; close: () => void; isOpen: bo
 const Ctx = createContext<MenuCtx>({ open: () => {}, close: () => {}, isOpen: false });
 export const useCommandMenu = () => useContext(Ctx);
 
+type Group = "Navigate" | "Create" | "Recent records" | "Records";
+
 type Command = {
   id: string;
-  group: "Navigate" | "Create" | "Recent records";
+  group: Group;
   label: string;
+  /** Muted context on the right (company, record type). */
+  meta?: string;
   hint?: ReactNode;
   icon: ReactNode;
   href: string;
 };
+
+const SEARCH_DEBOUNCE_MS = 150;
 
 function isTyping(t: EventTarget | null): boolean {
   const el = t as HTMLElement | null;
@@ -55,6 +65,8 @@ export function CommandMenuProvider({ children }: { children: ReactNode }) {
   const [isOpen, setIsOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [index, setIndex] = useState(0);
+  /** "create" = only the Create group is listed (opened from a "New" button). */
+  const [scope, setScope] = useState<"create" | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
 
@@ -87,28 +99,84 @@ export function CommandMenuProvider({ children }: { children: ReactNode }) {
       ),
       href: c.href,
     }));
-    const recent: Command[] = PEOPLE.slice(0, 5).map((p) => ({
-      id: `person-${p.id}`,
-      group: "Recent records",
-      label: `${fullName(p)} · ${companyById(p.companyId).name}`,
-      icon: <Avatar name={fullName(p)} size={24} square />,
-      href: `/app/crm?person=${p.id}`,
-    }));
-    return [...nav, ...create, ...recent];
+    nav.push({
+      id: "nav-settings",
+      group: "Navigate",
+      label: "Go to Settings",
+      icon: (
+        <IconSquare>
+          <Gear />
+        </IconSquare>
+      ),
+      href: "/app/settings",
+    });
+    return [...nav, ...create];
   }, []);
+
+  // Records come from the database (searchRecords), debounced while typing.
+  const [records, setRecords] = useState<RecordHit[]>([]);
+  const [searching, setSearching] = useState(false);
+  const searchSeq = useRef(0);
+  useEffect(() => {
+    if (!isOpen || scope) return;
+    const seq = ++searchSeq.current;
+    const q = query.trim();
+    const t = setTimeout(
+      async () => {
+        setSearching(true);
+        try {
+          const res = await searchRecords(q);
+          if (seq !== searchSeq.current) return; // a newer query is in flight
+          setRecords("error" in res ? [] : res.results);
+        } catch {
+          if (seq === searchSeq.current) setRecords([]);
+        } finally {
+          if (seq === searchSeq.current) setSearching(false);
+        }
+      },
+      q ? SEARCH_DEBOUNCE_MS : 0,
+    );
+    return () => clearTimeout(t);
+  }, [isOpen, query, scope]);
+
+  const recordCommands = useMemo<Command[]>(() => {
+    const group: Group = query.trim() ? "Records" : "Recent records";
+    return records.map((r) => ({
+      id: `${r.kind}-${r.id}`,
+      group,
+      label: r.label,
+      meta: r.meta,
+      icon:
+        r.kind === "person" ? (
+          <Avatar name={r.label} size={24} square />
+        ) : (
+          <IconSquare>{r.kind === "campaign" ? <PaperPlaneTilt /> : <Article />}</IconSquare>
+        ),
+      href: r.href,
+    }));
+  }, [records, query]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    if (!q) return commands;
-    return commands.filter((c) => c.label.toLowerCase().includes(q) || c.group.toLowerCase().includes(q));
-  }, [commands, query]);
+    if (scope === "create") {
+      const items = commands.filter((c) => c.group === "Create");
+      return q ? items.filter((c) => c.label.toLowerCase().includes(q)) : items;
+    }
+    const local = q ? commands.filter((c) => c.label.toLowerCase().includes(q) || c.group.toLowerCase().includes(q)) : commands;
+    // Records are already filtered by the server; don't filter them again by label.
+    return [...local, ...recordCommands];
+  }, [commands, recordCommands, query, scope]);
 
   const open = useCallback((group?: "create") => {
     setIsOpen(true);
-    setQuery(group === "create" ? "new" : "");
+    setScope(group === "create" ? "create" : null);
+    setQuery("");
     setIndex(0);
   }, []);
   const close = useCallback(() => setIsOpen(false), []);
+
+  // Keep the highlight inside the list when results change (e.g. records arrive).
+  const active = Math.min(index, Math.max(filtered.length - 1, 0));
 
   const run = useCallback(
     (c: Command | undefined) => {
@@ -127,6 +195,7 @@ export function CommandMenuProvider({ children }: { children: ReactNode }) {
         e.preventDefault();
         setIsOpen((v) => !v);
         setQuery("");
+        setScope(null);
         setIndex(0);
         return;
       }
@@ -154,10 +223,10 @@ export function CommandMenuProvider({ children }: { children: ReactNode }) {
   }, [isOpen]);
 
   useEffect(() => {
-    listRef.current?.querySelector<HTMLElement>(`[data-index="${index}"]`)?.scrollIntoView({ block: "nearest" });
-  }, [index]);
+    listRef.current?.querySelector<HTMLElement>(`[data-index="${active}"]`)?.scrollIntoView({ block: "nearest" });
+  }, [active]);
 
-  const groups = ["Navigate", "Create", "Recent records"] as const;
+  const groups: Group[] = ["Navigate", "Create", "Recent records", "Records"];
   let flatIndex = -1;
 
   return (
@@ -180,18 +249,38 @@ export function CommandMenuProvider({ children }: { children: ReactNode }) {
                 close();
               } else if (e.key === "ArrowDown") {
                 e.preventDefault();
-                setIndex((i) => Math.min(i + 1, filtered.length - 1));
+                setIndex(Math.min(active + 1, filtered.length - 1));
               } else if (e.key === "ArrowUp") {
                 e.preventDefault();
-                setIndex((i) => Math.max(i - 1, 0));
+                setIndex(Math.max(active - 1, 0));
               } else if (e.key === "Enter") {
                 e.preventDefault();
-                run(filtered[index]);
+                run(filtered[active]);
+              } else if (e.key === "Backspace" && scope && !query) {
+                setScope(null);
+                setIndex(0);
               }
             }}
           >
             <div className="flex h-12 shrink-0 items-center gap-2 border-b border-[#ebebeb] bg-[#fcfcfc] px-3">
               <MagnifyingGlass size={16} className="text-[#999]" />
+              {scope === "create" && (
+                <span className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md bg-[#f1f1f1] pr-1 pl-2 text-[12px] font-medium text-[#333]">
+                  Create
+                  <button
+                    type="button"
+                    aria-label="Show all commands"
+                    onClick={() => {
+                      setScope(null);
+                      setIndex(0);
+                      inputRef.current?.focus();
+                    }}
+                    className="grid size-4 place-items-center rounded text-[#999] hover:bg-black/[0.06] hover:text-[#333]"
+                  >
+                    <X size={10} weight="bold" />
+                  </button>
+                </span>
+              )}
               <input
                 ref={inputRef}
                 value={query}
@@ -199,13 +288,15 @@ export function CommandMenuProvider({ children }: { children: ReactNode }) {
                   setQuery(e.target.value);
                   setIndex(0);
                 }}
-                placeholder="Type anything…"
+                placeholder={scope === "create" ? "What do you want to create?" : "Type anything…"}
                 className="min-w-0 flex-1 bg-transparent text-[13px] text-[#333] outline-none placeholder:text-[#b3b3b3]"
               />
               <Kbd>Esc</Kbd>
             </div>
             <div ref={listRef} className="flex-1 overflow-y-auto p-2">
-              {filtered.length === 0 && <p className="px-2 py-6 text-center text-[13px] text-[#999]">No results for “{query}”</p>}
+              {filtered.length === 0 && (
+                <p className="px-2 py-6 text-center text-[13px] text-[#999]">{searching ? "Searching…" : `No results for “${query}”`}</p>
+              )}
               {groups.map((g) => {
                 const items = filtered.filter((c) => c.group === g);
                 if (!items.length) return null;
@@ -225,13 +316,18 @@ export function CommandMenuProvider({ children }: { children: ReactNode }) {
                             onClick={() => run(c)}
                             className={cn(
                               "flex h-8 items-center gap-2 rounded-lg px-2 text-left text-[13px] text-[#333]",
-                              index === i && "bg-black/[0.04]",
+                              active === i && "bg-black/[0.04]",
                             )}
                           >
                             {c.icon}
                             <span className="truncate">{c.label}</span>
-                            <span className="ml-auto flex shrink-0 gap-1">
-                              {c.hint ?? (index === i ? <ArrowRight size={14} className="text-[#999]" /> : null)}
+                            <span className="ml-auto flex min-w-0 shrink-0 items-center gap-1">
+                              {c.hint ??
+                                (active === i ? (
+                                  <ArrowRight size={14} className="text-[#999]" />
+                                ) : c.meta ? (
+                                  <span className="max-w-[150px] truncate text-[12px] text-[#999]">{c.meta}</span>
+                                ) : null)}
                             </span>
                           </button>
                         );

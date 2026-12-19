@@ -8,6 +8,27 @@
       "when": 1797644914743,
       "tag": "0000_init",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "6",
+      "when": 1797646031082,
+      "tag": "0001_social_repeat",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1797646111979,
+      "tag": "0002_pageview_props",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "6",
+      "when": 1797646196071,
+      "tag": "0003_email_send_step",
+      "breakpoints": true
     }
   ]
 }

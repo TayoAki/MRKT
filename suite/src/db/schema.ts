@@ -224,6 +224,8 @@ export const emailSends = sqliteTable(
     id: id(),
     campaignId: text("campaign_id").references(() => campaigns.id, { onDelete: "cascade" }),
     automationId: text("automation_id"),
+    /** The automation step that sent this email (automation sends only), for per-step stats. */
+    automationStepId: text("automation_step_id"),
     personId: text("person_id").references(() => people.id, { onDelete: "set null" }),
     email: text("email").notNull(),
     subject: text("subject").notNull(),
@@ -359,6 +361,8 @@ export const pageviews = sqliteTable(
     device: text("device"),
     country: text("country"),
     city: text("city"),
+    /** Custom event properties from `mrkt.track(name, props)` (flat string/number/boolean map). */
+    props: text("props", { mode: "json" }).$type<Record<string, string | number | boolean>>(),
     createdAt: createdAt(),
   },
   (t) => [
@@ -496,6 +500,8 @@ export const socialPosts = sqliteTable(
     externalUrl: text("external_url"),
     error: text("error"),
     postId: text("post_id"),
+    /** Repeat rule: after a successful publish, the next occurrence is queued this far ahead. Null = never. */
+    repeat: text("repeat", { enum: ["day", "week", "month"] }),
     createdAt: createdAt(),
     updatedAt: updatedAt(),
   },

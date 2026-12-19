@@ -13,7 +13,7 @@ const CARDS: Array<{ icon: Icon; title: string; copy: string }> = [
   {
     icon: Database,
     title: "Your data stays yours",
-    copy: "Contacts, events and content live in your own Postgres. Export anything, any time.",
+    copy: "Contacts, events and content live in your own SQLite or libSQL database. Export anything, any time.",
   },
   {
     icon: UsersThree,
@@ -82,7 +82,7 @@ export function OpenSource() {
         </div>
 
         <div className="mt-14 text-left">
-          <p className="font-mono text-[11px] tracking-wider text-white/50 uppercase">Built on great open source</p>
+          <p className="font-mono text-[11px] tracking-wider text-white/50 uppercase">Inspired by great open source</p>
           <div className="relative mt-4 grid grid-cols-2 rounded border border-white/10 sm:grid-cols-3 lg:grid-cols-6">
             <Plus className="-top-[7.5px] -left-[7.5px]" />
             <Plus className="-top-[7.5px] -right-[7.5px]" />
@@ -99,7 +99,7 @@ export function OpenSource() {
             ))}
           </div>
           <p className="mt-4 text-[13px] text-white/50">
-            Each project keeps its own license. Thank you to their maintainers.
+            MRKT is its own code base; its design learns from these projects. Thank you to their maintainers.
           </p>
         </div>
       </div>

@@ -7,6 +7,7 @@ import { redirect } from "next/navigation";
 import { connection } from "next/server";
 import { getDb } from "@/db";
 import { sessions, users } from "@/db/schema";
+import { appUrl } from "@/server/settings";
 
 /**
  * Email + password auth with server-side sessions (Data Access Layer pattern).
@@ -48,7 +49,9 @@ export async function startSession(userId: string): Promise<void> {
   jar.set(SESSION_COOKIE, token, {
     httpOnly: true,
     sameSite: "lax",
-    secure: process.env.NODE_ENV === "production" && process.env.MRKT_INSECURE_COOKIES !== "true",
+    // Secure cookies whenever the install is served over HTTPS (MRKT_APP_URL), so plain-HTTP
+    // self-hosts and local development can still sign in.
+    secure: appUrl().startsWith("https://"),
     path: "/",
     expires: expiresAt,
   });

@@ -3,7 +3,7 @@
 import { ArrowDown, Check, Minus } from "@phosphor-icons/react";
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { cn } from "@/lib/cn";
-import { INTENT_COLOR, INTENT_LABEL, kdBand, type Intent } from "@/lib/mock/keywords";
+import { INTENT_COLOR, INTENT_LABEL, kdBand, type Intent } from "./constants";
 
 /* Optic building blocks shared by the SEO screens (SITE_SPEC 7.10–7.11, research/openseo.md §6.8). */
 

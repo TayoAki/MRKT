@@ -1,68 +1,168 @@
 "use client";
 
-import {
-  Buildings,
-  CalendarBlank,
-  CurrencyDollar,
-  DotsThree,
-  Plus,
-  Star,
-  Tag as TagIcon,
-  TextAa,
-  Trash,
-  Trophy,
-  User,
-  type Icon,
-} from "@phosphor-icons/react";
+import { Buildings, CalendarBlank, CurrencyDollar, DotsThree, Kanban, Plus, Prohibit, Star, Tag as TagIcon, TextAa, Trash, Trophy, User, type Icon } from "@phosphor-icons/react";
 import { useRouter } from "next/navigation";
-import { useCallback, useMemo, useRef, useState, type DragEvent, type ReactNode } from "react";
-import { PageHead } from "@/components/app/Panel";
+import { useCallback, useMemo, useOptimistic, useRef, useState, useTransition, type DragEvent, type ReactNode } from "react";
+import { useWorkspace } from "@/components/app/AppShell";
+import { EmptyState, PageHead } from "@/components/app/Panel";
 import { DockAction, SelectionDock } from "@/components/app/SelectionDock";
 import { useToast } from "@/components/app/Toast";
 import { Button } from "@/components/ui/Button";
 import { Favicon, Tag } from "@/components/ui/parts";
 import { Seg } from "@/components/ui/Seg";
 import { cn } from "@/lib/cn";
-import { formatDate, formatMoney } from "@/lib/format";
-import { COMPANIES, DEALS, DEAL_STAGES, companyById, fullName, personById, type Deal, type DealStage } from "@/lib/mock/crm";
-import { at } from "@/lib/mock/now";
+import { dateLabel } from "@/lib/datetime";
+import { formatMoney } from "@/lib/format";
+import { createDealAction, deleteDealsAction, moveDealAction, reorderDealsAction, setDealsStageAction, updateDealAction } from "@/app/app/crm/pipeline/actions";
+import { DealDialog, type DealInput } from "./DealDialog";
+import { useConfirm } from "./Dialog";
 import { CompanyChip, PersonChip, Stars } from "./fields";
 import { Checkbox, Menu, MenuItem, MenuLabel } from "./Menu";
+import { DEAL_STAGES, dealStageLabel, isOpenDeal, type CompanyRef, type DealRow, type DealStage } from "./model";
 
 type Mode = "board" | "table";
 type Over = { stage: DealStage; index: number } | null;
 type SortBy = "amount" | "close" | "probability";
 
-const openTotal = (deals: Deal[]) => deals.filter((d) => d.stage !== "won").reduce((s, d) => s + d.amount, 0);
-const stageLabel = (id: DealStage) => DEAL_STAGES.find((s) => s.id === id)!.label;
+type Opt =
+  | { type: "move"; id: string; stage: DealStage; position: number }
+  | { type: "patch"; id: string; patch: Partial<DealRow> }
+  | { type: "remove"; ids: string[] }
+  | { type: "add"; deal: DealRow }
+  | { type: "order"; positions: Record<string, number> };
 
-/** CRM pipeline (SITE_SPEC 7.3): Twenty kanban with native HTML5 drag and drop. */
-export function PipelineScreen() {
-  const [deals, setDeals] = useState<Deal[]>(DEALS);
+function reduce(list: DealRow[], a: Opt): DealRow[] {
+  switch (a.type) {
+    case "move":
+      return list.map((d) => (d.id === a.id ? { ...d, stage: a.stage, position: a.position, probability: a.stage === "won" ? 5 : d.probability } : d));
+    case "patch":
+      return list.map((d) => (d.id === a.id ? { ...d, ...a.patch } : d));
+    case "remove":
+      return list.filter((d) => !a.ids.includes(d.id));
+    case "add":
+      return [a.deal, ...list];
+    case "order":
+      return list.map((d) => (a.positions[d.id] !== undefined ? { ...d, position: a.positions[d.id] } : d));
+  }
+}
+
+const byPosition = (a: DealRow, b: DealRow) => a.position - b.position;
+
+export type PipelineData = { deals: DealRow[]; companies: CompanyRef[]; owners: string[]; dealId: string | null; isNew: boolean };
+
+/** CRM pipeline (SITE_SPEC 7.3): Twenty kanban with native HTML5 drag and drop, backed by `deals`. */
+export function PipelineScreen({ data }: { data: PipelineData }) {
+  const router = useRouter();
+  const { toast } = useToast();
+  const [deals, apply] = useOptimistic(data.deals, reduce);
+  const [, start] = useTransition();
   const [mode, setMode] = useState<Mode>("board");
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
   const [creating, setCreating] = useState<DealStage | null>(null);
-  const { toast } = useToast();
+  const [dialog, setDialog] = useState<{ deal: DealRow | null; stage?: DealStage } | null>(() =>
+    data.isNew ? { deal: null } : null,
+  );
+  const [confirmEl, confirm] = useConfirm();
   const seq = useRef(0);
 
-  const open = deals.filter((d) => d.stage !== "won");
+  // `?deal=<id>` (from a person's Deals tab) opens that deal once it's known.
+  const [seenDeal, setSeenDeal] = useState<string | null>(null);
+  if (data.dealId && data.dealId !== seenDeal) {
+    setSeenDeal(data.dealId);
+    const d = data.deals.find((x) => x.id === data.dealId);
+    if (d) setDialog({ deal: d });
+  }
+
+  const open = deals.filter((d) => isOpenDeal(d.stage));
+  const openTotal = open.reduce((s, d) => s + d.amount, 0);
   const clear = useCallback(() => setSelected(new Set()), []);
 
-  const createDeal = (stage: DealStage, name: string) => {
+  const closeDialog = () => {
+    setDialog(null);
+    if (data.dealId || data.isNew) router.replace("/app/crm/pipeline", { scroll: false });
+  };
+
+  const run = (optimistic: Opt | null, action: () => Promise<{ error: string } | object>, ok?: string) =>
+    start(async () => {
+      if (optimistic) apply(optimistic);
+      const res = await action();
+      if ("error" in res) toast((res as { error: string }).error);
+      else if (ok) toast(ok);
+    });
+
+  const quickCreate = (stage: DealStage, name: string) => {
+    const lower = name.toLowerCase();
+    const company = data.companies.find((c) => lower.startsWith(c.name.toLowerCase()) || lower.startsWith(c.name.toLowerCase().split(" ")[0] + " "));
+    const top = Math.min(0, ...deals.filter((d) => d.stage === stage).map((d) => d.position)) - 1;
     seq.current += 1;
-    const company = COMPANIES.find((c) => name.toLowerCase().startsWith(c.name.toLowerCase().split(" ")[0])) ?? COMPANIES[0];
-    const deal: Deal = {
-      id: `new${seq.current}`,
-      name: name.includes("·") ? name : `${company.name} · ${name}`,
-      companyId: company.id,
-      contactId: "p1",
+    const temp: DealRow = {
+      id: `tmp-${seq.current}`,
+      name,
+      companyId: company?.id ?? null,
+      company: company ?? null,
+      contactId: null,
+      contact: null,
       amount: 0,
       stage,
-      closeDate: at(30, 12),
+      closeDate: null,
       probability: 2,
+      position: top,
+      owner: "",
     };
-    setDeals((list) => [deal, ...list]);
-    toast(`Created ${deal.name}`);
+    run({ type: "add", deal: temp }, () => createDealAction({ name, stage, companyId: company?.id ?? null }), `Created ${name}`);
+  };
+
+  const saveDialog = (input: DealInput, contact: { id: string; name: string } | null): Promise<string | null> =>
+    new Promise((resolve) => {
+      const current = dialog?.deal;
+      start(async () => {
+        const company = data.companies.find((c) => c.id === input.companyId) ?? null;
+        if (current) {
+          apply({
+            type: "patch",
+            id: current.id,
+            patch: {
+              ...input,
+              company,
+              contact: contact ? { id: contact.id, name: contact.name } : null,
+              closeDate: input.closeDate ? new Date(`${input.closeDate}T12:00:00Z`) : null,
+            },
+          });
+          const res = await updateDealAction(current.id, input);
+          if ("error" in res) return resolve(res.error);
+          toast(`Saved ${input.name}`);
+        } else {
+          const res = await createDealAction(input);
+          if ("error" in res) return resolve(res.error);
+          toast(`Created ${input.name}`);
+        }
+        resolve(null);
+        closeDialog();
+      });
+    });
+
+  const deleteDeals = async (ids: string[]) => {
+    const one = deals.find((d) => d.id === ids[0]);
+    const ok = await confirm({
+      title: ids.length === 1 ? `Delete ${one?.name ?? "this deal"}?` : `Delete ${ids.length} deals?`,
+      body: "This can't be undone.",
+      confirmLabel: "Delete",
+      danger: true,
+    });
+    if (!ok) return false;
+    run({ type: "remove", ids }, () => deleteDealsAction(ids), ids.length === 1 ? `Deleted ${one?.name ?? "deal"}` : `Deleted ${ids.length} deals`);
+    setSelected((s) => new Set([...s].filter((x) => !ids.includes(x))));
+    return true;
+  };
+
+  const setStage = (ids: string[], stage: DealStage) => {
+    const top = Math.min(0, ...deals.filter((d) => d.stage === stage).map((d) => d.position)) - 1;
+    start(async () => {
+      ids.forEach((id, k) => apply({ type: "move", id, stage, position: top - k }));
+      const res = await setDealsStageAction(ids, stage);
+      toast("error" in res ? res.error : `Moved ${ids.length} ${ids.length === 1 ? "deal" : "deals"} to ${dealStageLabel(stage)}`);
+    });
+    clear();
   };
 
   return (
@@ -70,7 +170,7 @@ export function PipelineScreen() {
       <PageHead
         module="crm"
         title="Pipeline"
-        description={`${formatMoney(openTotal(deals))} open across ${open.length} deals.`}
+        description={`${formatMoney(openTotal)} open across ${open.length} ${open.length === 1 ? "deal" : "deals"}.`}
         actions={
           <>
             <Seg<Mode>
@@ -82,14 +182,7 @@ export function PipelineScreen() {
               onChange={setMode}
               ariaLabel="Layout"
             />
-            <Button
-              variant="ink"
-              size="app"
-              onClick={() => {
-                setMode("board");
-                setCreating("new");
-              }}
-            >
+            <Button variant="ink" size="app" onClick={() => setDialog({ deal: null })}>
               <Plus weight="bold" />
               New deal
             </Button>
@@ -97,35 +190,71 @@ export function PipelineScreen() {
         }
       />
 
-      {mode === "board" ? (
-        <Board deals={deals} setDeals={setDeals} selected={selected} setSelected={setSelected} creating={creating} setCreating={setCreating} onCreate={createDeal} />
+      {deals.length === 0 && !creating ? (
+        <div className="rounded-[14px] bg-white shadow-[var(--sh-o-panel)]">
+          <EmptyState icon={<Kanban />} title="No deals yet" action={<Button variant="ink" size="sm" onClick={() => setDialog({ deal: null })}>New deal</Button>}>
+            Track opportunities from first contact to closed. Create a deal, then drag it across stages as it moves.
+          </EmptyState>
+        </div>
+      ) : mode === "board" ? (
+        <Board
+          deals={deals}
+          selected={selected}
+          setSelected={setSelected}
+          creating={creating}
+          setCreating={setCreating}
+          onCreate={quickCreate}
+          onOpen={(d) => !d.id.startsWith("tmp-") && setDialog({ deal: d })}
+          onMove={(d, stage, position) =>
+            run({ type: "move", id: d.id, stage, position }, () => moveDealAction(d.id, stage, position), d.stage !== stage ? `Moved ${d.company?.name ?? d.name} to ${dealStageLabel(stage)}` : undefined)
+          }
+          onReorder={(stage, ids) => {
+            const positions = Object.fromEntries(ids.map((id, k) => [id, k]));
+            run({ type: "order", positions }, () => reorderDealsAction(stage, ids));
+          }}
+        />
       ) : (
-        <DealTable deals={deals} />
+        <DealTable deals={deals} onOpen={(d) => setDialog({ deal: d })} />
       )}
 
       <SelectionDock count={selected.size} onClear={clear} noun={selected.size === 1 ? "deal selected" : "deals selected"}>
-        <DockAction
-          onClick={() => {
-            setDeals((list) => list.map((d) => (selected.has(d.id) ? { ...d, stage: "won", probability: 5 } : d)));
-            toast(`Marked ${selected.size} as won`);
-            clear();
-          }}
-        >
+        <DockAction onClick={() => setStage([...selected], "won")}>
           <Trophy />
           Mark won
         </DockAction>
-        <DockAction
-          danger
-          onClick={() => {
-            setDeals((list) => list.filter((d) => !selected.has(d.id)));
-            toast(`Deleted ${selected.size} ${selected.size === 1 ? "deal" : "deals"}`);
-            clear();
-          }}
-        >
+        <DockAction onClick={() => setStage([...selected], "lost")}>
+          <Prohibit />
+          Mark lost
+        </DockAction>
+        <DockAction danger onClick={() => void deleteDeals([...selected])}>
           <Trash />
           Delete
         </DockAction>
       </SelectionDock>
+
+      {dialog && (
+        <DealDialog
+          key={dialog.deal?.id ?? "new"}
+          deal={dialog.deal}
+          defaultStage={dialog.stage}
+          companies={data.companies}
+          owners={data.owners}
+          onClose={closeDialog}
+          onSave={saveDialog}
+          onDelete={
+            dialog.deal
+              ? async () => {
+                  const id = dialog.deal!.id;
+                  setDialog(null);
+                  const done = await deleteDeals([id]);
+                  if (!done) setDialog({ deal: dialog.deal });
+                  else if (data.dealId) router.replace("/app/crm/pipeline", { scroll: false });
+                }
+              : undefined
+          }
+        />
+      )}
+      {confirmEl}
     </div>
   );
 }
@@ -136,27 +265,30 @@ export function PipelineScreen() {
 
 function Board({
   deals,
-  setDeals,
   selected,
   setSelected,
   creating,
   setCreating,
   onCreate,
+  onOpen,
+  onMove,
+  onReorder,
 }: {
-  deals: Deal[];
-  setDeals: React.Dispatch<React.SetStateAction<Deal[]>>;
+  deals: DealRow[];
   selected: Set<string>;
   setSelected: (s: Set<string>) => void;
   creating: DealStage | null;
   setCreating: (s: DealStage | null) => void;
   onCreate: (stage: DealStage, name: string) => void;
+  onOpen: (d: DealRow) => void;
+  onMove: (d: DealRow, stage: DealStage, position: number) => void;
+  onReorder: (stage: DealStage, ids: string[]) => void;
 }) {
-  const { toast } = useToast();
   const [dragId, setDragId] = useState<string | null>(null);
   const [over, setOver] = useState<Over>(null);
   const [menu, setMenu] = useState<{ stage: DealStage; anchor: HTMLElement } | null>(null);
 
-  const columns = useMemo(() => DEAL_STAGES.map((s) => ({ ...s, deals: deals.filter((d) => d.stage === s.id) })), [deals]);
+  const columns = useMemo(() => DEAL_STAGES.map((s) => ({ ...s, deals: deals.filter((d) => d.stage === s.id).sort(byPosition) })), [deals]);
 
   const indexAt = (col: HTMLElement, y: number) => {
     const cards = [...col.querySelectorAll<HTMLElement>("[data-card]")].filter((el) => el.dataset.card !== dragId);
@@ -166,7 +298,7 @@ function Board({
     }).length;
   };
 
-  const onDragStart = (e: DragEvent<HTMLElement>, d: Deal) => {
+  const onDragStart = (e: DragEvent<HTMLElement>, d: DealRow) => {
     e.dataTransfer.effectAllowed = "move";
     e.dataTransfer.setData("text/plain", d.id);
     // Drag preview: a copy of the card lifted with Twenty's strong shadow.
@@ -190,26 +322,27 @@ function Board({
     setDragId(null);
     setOver(null);
     const deal = deals.find((d) => d.id === id);
-    if (!deal) return;
-    setDeals((list) => {
-      const rest = list.filter((d) => d.id !== id);
-      const moved = { ...deal, stage, probability: stage === "won" ? 5 : deal.probability };
-      const peers = rest.filter((d) => d.stage === stage);
-      const before = peers[target];
-      const at = before ? rest.indexOf(before) : peers.length ? rest.indexOf(peers[peers.length - 1]) + 1 : rest.length;
-      return [...rest.slice(0, at), moved, ...rest.slice(at)];
-    });
-    if (deal.stage !== stage) toast(`Moved ${companyById(deal.companyId).name} to ${stageLabel(stage)}`);
+    if (!deal || deal.id.startsWith("tmp-")) return;
+    const peers = deals.filter((d) => d.stage === stage && d.id !== id).sort(byPosition);
+    const before = peers[target - 1];
+    const after = peers[target];
+    // Same slot as before: nothing to do.
+    if (deal.stage === stage) {
+      const col = deals.filter((d) => d.stage === stage).sort(byPosition);
+      const i = col.findIndex((d) => d.id === id);
+      if (col[i - 1]?.id === before?.id && col[i + 1]?.id === after?.id) return;
+    }
+    const position = before && after ? (before.position + after.position) / 2 : before ? before.position + 1 : after ? after.position - 1 : 0;
+    onMove(deal, stage, position);
   };
 
   const sortColumn = (stage: DealStage, by: SortBy) => {
-    setDeals((list) => {
-      const peers = list.filter((d) => d.stage === stage);
-      const key = (d: Deal) => (by === "amount" ? -d.amount : by === "probability" ? -d.probability : new Date(d.closeDate).getTime());
-      const sorted = [...peers].sort((a, b) => key(a) - key(b));
-      let k = 0;
-      return list.map((d) => (d.stage === stage ? sorted[k++] : d));
-    });
+    const peers = deals.filter((d) => d.stage === stage && !d.id.startsWith("tmp-"));
+    const key = (d: DealRow) => (by === "amount" ? -d.amount : by === "probability" ? -d.probability : d.closeDate ? new Date(d.closeDate).getTime() : Infinity);
+    onReorder(
+      stage,
+      [...peers].sort((a, b) => key(a) - key(b)).map((d) => d.id),
+    );
     setMenu(null);
   };
 
@@ -269,11 +402,12 @@ function Board({
                 )}
                 {col.deals.map((d, i) => (
                   <div key={d.id}>
-                    {isOver && over?.index === i && dragId && <InsertLine />}
+                    {isOver && over?.index === i && dragId && dragId !== d.id && <InsertLine />}
                     <DealCard
                       deal={d}
                       dragging={dragId === d.id}
                       checked={selected.has(d.id)}
+                      onOpen={() => onOpen(d)}
                       onCheck={() => {
                         const next = new Set(selected);
                         if (next.has(d.id)) next.delete(d.id);
@@ -306,7 +440,7 @@ function Board({
 
       {menu && (
         <Menu anchor={menu.anchor} onClose={() => setMenu(null)} width={200} label="Column options">
-          <MenuLabel>Sort {stageLabel(menu.stage)} by</MenuLabel>
+          <MenuLabel>Sort {dealStageLabel(menu.stage)} by</MenuLabel>
           <MenuItem icon={<CurrencyDollar />} onSelect={() => sortColumn(menu.stage, "amount")}>
             Amount
           </MenuItem>
@@ -343,38 +477,41 @@ function DealCard({
   deal: d,
   dragging,
   checked,
+  onOpen,
   onCheck,
   onDragStart,
   onDragEnd,
 }: {
-  deal: Deal;
+  deal: DealRow;
   dragging: boolean;
   checked: boolean;
+  onOpen: () => void;
   onCheck: () => void;
   onDragStart: (e: DragEvent<HTMLElement>) => void;
   onDragEnd: () => void;
 }) {
   const router = useRouter();
-  const company = companyById(d.companyId);
-  const contact = personById(d.contactId);
+  const { workspace } = useWorkspace();
+  const pending = d.id.startsWith("tmp-");
   return (
     <article
       data-card={d.id}
-      draggable
+      draggable={!pending}
       onDragStart={onDragStart}
       onDragEnd={onDragEnd}
       className={cn(
         "group/card mb-2 cursor-grab rounded border transition-[border-color,background-color,opacity] duration-150 active:cursor-grabbing",
         checked ? "border-[#abbdf9] bg-[#f7f9ff]" : "border-[#ebebeb] bg-[#fcfcfc] hover:border-[#d6d6d6]",
         dragging && "opacity-30",
+        pending && "opacity-60",
       )}
     >
       <header className="flex h-8 items-center gap-2 px-2">
-        <Favicon domain={company.domain} size={14} />
+        <Favicon domain={d.company?.domain || d.company?.name || d.name} size={14} />
         <button
           type="button"
-          onClick={() => contact && router.push(`/app/crm?person=${contact.id}`)}
-          title={contact ? `Open ${fullName(contact)}` : undefined}
+          onClick={onOpen}
+          title={`Edit ${d.name}`}
           className="min-w-0 flex-1 truncate text-left text-[13px] font-medium text-[#333] hover:underline hover:decoration-[#d6d6d6] hover:underline-offset-2"
         >
           {d.name}
@@ -393,18 +530,26 @@ function DealCard({
       </header>
       <div className="space-y-1.5 px-2 pb-2 text-[12px] text-[#666]">
         <Row icon={CurrencyDollar}>
-          <span className={cn("font-medium tabular-nums", d.amount ? "text-[#333]" : "text-[#b3b3b3]")}>{d.amount ? formatMoney(d.amount) : "Amount"}</span>
+          <button type="button" onClick={onOpen} className={cn("font-medium tabular-nums", d.amount ? "text-[#333]" : "text-[#b3b3b3]")}>
+            {d.amount ? formatMoney(d.amount) : "Amount"}
+          </button>
         </Row>
-        <Row icon={Buildings}>
-          <CompanyChip company={company} />
-        </Row>
-        {contact && (
+        {d.company && (
+          <Row icon={Buildings}>
+            <CompanyChip company={d.company} />
+          </Row>
+        )}
+        {d.contact && (
           <Row icon={User}>
-            <PersonChip name={fullName(contact)} />
+            <button type="button" onClick={() => router.push(`/app/crm?person=${d.contact!.id}`)} title={`Open ${d.contact.name}`} className="min-w-0 rounded-[4px] hover:opacity-80">
+              <PersonChip name={d.contact.name} />
+            </button>
           </Row>
         )}
         <Row icon={CalendarBlank}>
-          <span className="tabular-nums">{formatDate(d.closeDate)}</span>
+          <button type="button" onClick={onOpen} className={cn("tabular-nums", !d.closeDate && "text-[#b3b3b3]")}>
+            {d.closeDate ? dateLabel(d.closeDate, workspace.timezone) : "Close date"}
+          </button>
         </Row>
         <Row icon={Star}>
           <Stars value={d.probability} />
@@ -420,7 +565,7 @@ function NewCard({ onDone }: { onDone: (name: string) => void }) {
   const finish = (v: string) => {
     if (done.current) return;
     done.current = true;
-    onDone(v.trim());
+    onDone(v.trim().slice(0, 160));
   };
   return (
     <div className="mb-2 rounded border border-[#abbdf9] bg-white p-1 shadow-[0_2px_4px_rgba(0,0,0,.06)]">
@@ -456,9 +601,12 @@ const TABLE_COLS: Array<{ label: string; icon: Icon; width: number; right?: bool
   { label: "Probability", icon: Star, width: 110 },
 ];
 
-function DealTable({ deals }: { deals: Deal[] }) {
-  const rows = [...deals].sort((a, b) => DEAL_STAGES.findIndex((s) => s.id === a.stage) - DEAL_STAGES.findIndex((s) => s.id === b.stage) || b.amount - a.amount);
+function DealTable({ deals, onOpen }: { deals: DealRow[]; onOpen: (d: DealRow) => void }) {
+  const { workspace } = useWorkspace();
+  const order = (s: DealStage) => DEAL_STAGES.findIndex((x) => x.id === s);
+  const rows = [...deals].sort((a, b) => order(a.stage) - order(b.stage) || b.amount - a.amount);
   const cell = "h-8 border-r border-b border-[#f1f1f1] bg-white px-2 whitespace-nowrap group-hover/row:bg-[#fcfcfc]";
+  const openSum = rows.filter((d) => isOpenDeal(d.stage)).reduce((s, d) => s + d.amount, 0);
   return (
     <div className="overflow-hidden rounded-[14px] bg-white shadow-[var(--sh-o-panel)]">
       <div className="overflow-x-auto">
@@ -485,12 +633,11 @@ function DealTable({ deals }: { deals: Deal[] }) {
           <tbody>
             {rows.map((d) => {
               const stage = DEAL_STAGES.find((s) => s.id === d.stage)!;
-              const contact = personById(d.contactId);
               return (
-                <tr key={d.id} className="group/row">
+                <tr key={d.id} className="group/row cursor-pointer" onClick={() => !d.id.startsWith("tmp-") && onOpen(d)}>
                   <td className={cn(cell, "font-medium")}>
                     <span className="flex items-center gap-1.5 truncate">
-                      <Favicon domain={companyById(d.companyId).domain} size={14} />
+                      <Favicon domain={d.company?.domain || d.company?.name || d.name} size={14} />
                       <span className="truncate">{d.name}</span>
                     </span>
                   </td>
@@ -498,11 +645,9 @@ function DealTable({ deals }: { deals: Deal[] }) {
                     <Tag color={stage.color}>{stage.label}</Tag>
                   </td>
                   <td className={cn(cell, "text-right tabular-nums")}>{formatMoney(d.amount)}</td>
-                  <td className={cell}>
-                    <CompanyChip company={companyById(d.companyId)} />
-                  </td>
-                  <td className={cell}>{contact && <PersonChip name={fullName(contact)} />}</td>
-                  <td className={cn(cell, "text-[#666] tabular-nums")}>{formatDate(d.closeDate)}</td>
+                  <td className={cell}>{d.company && <CompanyChip company={d.company} />}</td>
+                  <td className={cell}>{d.contact && <PersonChip name={d.contact.name} />}</td>
+                  <td className={cn(cell, "text-[#666] tabular-nums")}>{d.closeDate ? dateLabel(d.closeDate, workspace.timezone) : ""}</td>
                   <td className={cell}>
                     <Stars value={d.probability} />
                   </td>
@@ -516,7 +661,7 @@ function DealTable({ deals }: { deals: Deal[] }) {
               <td className="border-r border-[#f1f1f1] px-2">{rows.length} deals</td>
               <td className="border-r border-[#f1f1f1]" />
               <td className="border-r border-[#f1f1f1] px-2 text-right">
-                Sum <span className="text-[#333] tabular-nums">{formatMoney(rows.reduce((s, d) => s + d.amount, 0))}</span>
+                Open <span className="text-[#333] tabular-nums">{formatMoney(openSum)}</span>
               </td>
               <td colSpan={5} />
             </tr>

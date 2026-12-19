@@ -1,44 +1,50 @@
 "use client";
 
-import { ChartBar, Copy, Eye, Trash } from "@phosphor-icons/react";
+import { ArrowsClockwise, ChartBar, Copy, Eye, Trash } from "@phosphor-icons/react";
 import { cn } from "@/lib/cn";
-import { NOW } from "@/lib/mock/now";
-import { channelById, DEFAULT_TAG_COLOR, METHODS, TAGS, type SocialPost } from "@/lib/mock/social";
-import { ChannelAvatar } from "./network";
-import { clock, parse } from "./dates";
+import { METHODS, tagColor, type ChannelView, type PostView } from "./config";
+import { ChannelAvatar, UNKNOWN_CHANNEL } from "./network";
+import { clock } from "./dates";
 
 /* Postiz `CalendarItem`, light translation (SITE_SPEC 7.12). */
 
+/** A post placed on the calendar: `at` is its scheduled time as a wall date in the workspace zone. */
+export type CalPost = PostView & { at: Date };
+
 export type CardActions = {
-  onOpen: (post: SocialPost) => void;
-  onDuplicate: (post: SocialPost) => void;
-  onStats: (post: SocialPost) => void;
-  onDelete: (post: SocialPost) => void;
+  onOpen: (post: CalPost) => void;
+  onDuplicate: (post: CalPost) => void;
+  onStats: (post: CalPost) => void;
+  onDelete: (post: CalPost) => void;
 };
 
 export function PostCard({
   post,
+  channel = UNKNOWN_CHANNEL,
+  now,
   actions,
   dragging,
   onDragStart,
   onDragEnd,
   compact,
 }: {
-  post: SocialPost;
+  post: CalPost;
+  channel?: ChannelView;
+  /** Current wall time in the workspace zone. */
+  now: Date;
   actions: CardActions;
   dragging?: boolean;
-  onDragStart?: (post: SocialPost) => void;
+  onDragStart?: (post: CalPost) => void;
   onDragEnd?: () => void;
   compact?: boolean;
 }) {
-  const channel = channelById(post.channelId);
-  const at = parse(post.at);
-  const past = at.getTime() < NOW.getTime();
-  const color = post.tag ? TAGS[post.tag] : DEFAULT_TAG_COLOR;
-  const method = METHODS[post.method];
+  const at = post.at;
+  const past = at.getTime() < now.getTime();
+  const color = tagColor(post.tag);
+  const method = METHODS[post.method] ?? METHODS.web;
   const movable = post.state !== "published";
 
-  const act = (fn: (p: SocialPost) => void) => (e: React.MouseEvent) => {
+  const act = (fn: (p: CalPost) => void) => (e: React.MouseEvent) => {
     e.stopPropagation();
     fn(post);
   };
@@ -70,7 +76,7 @@ export function PostCard({
       )}
       {post.state === "error" && (
         <span
-          title={post.error}
+          title={post.error ?? undefined}
           aria-label={`Failed: ${post.error ?? "publishing failed"}`}
           className="absolute -top-1.5 -left-1.5 z-[16] grid size-4 place-items-center rounded-full bg-[#e5484d] text-[10px] font-bold text-white"
         >
@@ -125,7 +131,15 @@ export function PostCard({
             {post.state === "draft" && <span className="text-[var(--o-ink-3)]">Draft: </span>}
             {post.text}
           </span>
-          <span className="block text-xs leading-4 text-[var(--o-ink-3)] tabular-nums">{clock(at)}</span>
+          <span className="flex items-center gap-1 text-xs leading-4 text-[var(--o-ink-3)] tabular-nums">
+            {clock(at)}
+            {post.repeat && <ArrowsClockwise size={10} weight="bold" aria-label={`Repeats every ${post.repeat}`} />}
+            {post.state === "queue" && post.error && (
+              <span title={post.error} className="truncate text-[#a65706]">
+                · retrying
+              </span>
+            )}
+          </span>
         </span>
       </button>
 

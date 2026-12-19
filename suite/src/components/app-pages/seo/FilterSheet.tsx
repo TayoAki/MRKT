@@ -3,7 +3,7 @@
 import { MagnifyingGlass, X } from "@phosphor-icons/react";
 import { useEffect, useMemo, useRef, type ReactNode } from "react";
 import { cn } from "@/lib/cn";
-import { INTENT_COLOR, INTENT_LABEL, INTENT_ORDER, type Intent, type KeywordRow } from "@/lib/mock/keywords";
+import { INTENT_COLOR, INTENT_LABEL, INTENT_ORDER, type Intent, type KwRow } from "./constants";
 import { inkBtn } from "./optic";
 
 /* SITE_SPEC 7.10 filter sheet: a right drawer that edits a draft; the apply button carries a live count. */
@@ -32,7 +32,7 @@ function terms(s: string): string[] {
     .filter(Boolean);
 }
 
-export function applyFilters(rows: KeywordRow[], f: KeywordFilters): KeywordRow[] {
+export function applyFilters(rows: KwRow[], f: KeywordFilters): KwRow[] {
   const minVol = num(f.minVol);
   const maxVol = num(f.maxVol);
   const kdMin = num(f.kdMin);
@@ -40,10 +40,11 @@ export function applyFilters(rows: KeywordRow[], f: KeywordFilters): KeywordRow[
   const inc = terms(f.include);
   const exc = terms(f.exclude);
   return rows.filter((r) => {
-    if (minVol !== null && r.volume < minVol) return false;
-    if (maxVol !== null && r.volume > maxVol) return false;
-    if (kdMin !== null && r.kd < kdMin) return false;
-    if (kdMax !== null && r.kd > kdMax) return false;
+    // Rows without data (keywords added by hand) never match a numeric range.
+    if (minVol !== null && (r.volume === null || r.volume < minVol)) return false;
+    if (maxVol !== null && (r.volume === null || r.volume > maxVol)) return false;
+    if (kdMin !== null && (r.kd === null || r.kd < kdMin)) return false;
+    if (kdMax !== null && (r.kd === null || r.kd > kdMax)) return false;
     if (f.intents.length && !f.intents.includes(r.intent)) return false;
     if (inc.length && !inc.some((t) => r.keyword.includes(t))) return false;
     if (exc.length && exc.some((t) => r.keyword.includes(t))) return false;
@@ -131,6 +132,7 @@ function Group({ title, hint, onClear, children }: { title: string; hint?: React
 
 export function FilterSheet({
   open,
+  title = "Filter keyword ideas",
   rows,
   draft,
   onChange,
@@ -138,7 +140,8 @@ export function FilterSheet({
   onClose,
 }: {
   open: boolean;
-  rows: KeywordRow[];
+  title?: string;
+  rows: KwRow[];
   draft: KeywordFilters;
   onChange: (patch: Partial<KeywordFilters>) => void;
   onApply: () => void;
@@ -173,12 +176,12 @@ export function FilterSheet({
       <div className="fixed inset-0 z-40 animate-fade-in bg-[var(--o-scrim)] backdrop-blur-[6px] backdrop-saturate-[1.2]" onClick={onClose} aria-hidden />
       <div
         role="dialog"
-        aria-label="Filter keyword ideas"
+        aria-label={title}
         className="fixed inset-y-2 right-2 z-50 flex w-[360px] max-w-[calc(100vw-16px)] animate-slide-in-right flex-col overflow-hidden rounded-[14px] bg-[var(--o-float-face)] text-[13px] shadow-[var(--sh-o-menu)] backdrop-blur-[24px] backdrop-saturate-[1.8]"
       >
         <div className="flex items-start gap-3 px-4 pt-4 pb-1">
           <div className="min-w-0">
-            <b className="block font-semibold">Filter keyword ideas</b>
+            <b className="block font-semibold">{title}</b>
             <span className="text-xs text-[var(--o-ink-2)]">The table updates when you press Show.</span>
           </div>
           <button

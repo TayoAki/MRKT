@@ -41,9 +41,22 @@ export async function seedIfEmpty(db: DB): Promise<void> {
 export async function seedDemo(db: DB): Promise<void> {
   const started = Date.now();
   const real = new Date();
-  const shift = real.getTime() - NOW.getTime();
-  /** Mock naive ISO → real Date at the same distance from "now". */
-  const rebase = (naive: string): Date => new Date(new Date(naive).getTime() + shift);
+  // Move mock dates by whole days so clock times stay realistic (a 9:00 post stays at 9:00),
+  // then nudge by a day where needed so past items stay in the past and future items in the future.
+  const dayMs = 86_400_000;
+  const mockMidnight = new Date(NOW.getFullYear(), NOW.getMonth(), NOW.getDate()).getTime();
+  const realMidnight = new Date(real.getFullYear(), real.getMonth(), real.getDate()).getTime();
+  const dayShift = Math.round((realMidnight - mockMidnight) / dayMs);
+  /** Mock naive ISO → real Date, same clock time, same side of "now". */
+  const rebase = (naive: string): Date => {
+    const mock = new Date(naive);
+    const d = new Date(mock);
+    d.setDate(d.getDate() + dayShift);
+    const wasPast = mock.getTime() <= NOW.getTime();
+    if (wasPast && d.getTime() > real.getTime()) d.setDate(d.getDate() - 1);
+    if (!wasPast && d.getTime() <= real.getTime()) d.setDate(d.getDate() + 1);
+    return d;
+  };
   const rand = mulberry32(20261217);
   const pick = <T,>(items: Array<[T, number]>): T => {
     const total = items.reduce((sum, [, w]) => sum + w, 0);

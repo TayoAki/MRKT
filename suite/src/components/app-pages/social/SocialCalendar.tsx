@@ -1,142 +1,239 @@
 "use client";
 
-import { CaretLeft, CaretRight, Plus, X } from "@phosphor-icons/react";
-import { usePathname, useRouter, useSearchParams } from "next/navigation";
-import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { CaretLeft, CaretRight, Plus } from "@phosphor-icons/react";
+import { useRouter } from "next/navigation";
+import { useEffect, useMemo, useOptimistic, useState, useSyncExternalStore, useTransition } from "react";
 import { cn } from "@/lib/cn";
-import { formatNumber } from "@/lib/format";
-import { NOW, toNaive } from "@/lib/mock/now";
-import { hashString } from "@/lib/mock/random";
-import {
-  CHANNELS,
-  COMPOSER_DEFAULT_AT,
-  COMPOSER_DEFAULT_TEXT,
-  NETWORKS,
-  SOCIAL_POSTS,
-  type Channel,
-  type Network,
-  type SocialPost,
-} from "@/lib/mock/social";
 import { useToast } from "@/components/app/Toast";
-import { ChannelsPanel } from "./ChannelsPanel";
-import { Composer, type ComposerInit, type ComposerResult } from "./Composer";
+import {
+  deleteChannelAction,
+  deletePostAction,
+  duplicatePostAction,
+  reschedulePostAction,
+  setChannelDisabledAction,
+} from "@/app/app/social/actions";
+import { NETWORKS, type CalendarView, type ChannelView, type PostView } from "./config";
+import { ChannelsPanel, type ChannelMenuApi } from "./ChannelsPanel";
+import { AiDraftDialog, ConfirmDialog, ConnectDialog, RenameDialog, StatsDialog } from "./ChannelDialogs";
+import { Composer, type ComposerInit, type ComposerSaved } from "./Composer";
 import { MonthView } from "./MonthView";
-import { ChannelAvatar, NetworkGlyph } from "./network";
-import type { CardActions } from "./PostCard";
+import { ChannelAvatar } from "./network";
+import type { CalPost, CardActions } from "./PostCard";
 import { WeekView, type DragApi } from "./WeekView";
-import { addDays, clock, dayLabel, monthLabel, parse, startOfDay, startOfWeek, TODAY, weekdayIndex, WEEKDAYS_SHORT, weekLabel } from "./dates";
+import {
+  addDays,
+  clock,
+  dayKeyOf,
+  dayLabel,
+  fromWall,
+  monthLabel,
+  nextSlot,
+  parseDayKey,
+  startOfDay,
+  startOfWeek,
+  stepCursor,
+  toWall,
+  visibleRange,
+  wallDate,
+  weekdayIndex,
+  WEEKDAYS_SHORT,
+  weekLabel,
+} from "./dates";
 
-/* SITE_SPEC 7.12 — Postiz calendar + composer, translated to MRKT's light desk. */
+/* SITE_SPEC 7.12 — Postiz calendar + composer, translated to MRKT's light desk. Data comes from the
+ * page (social_posts for the visible range, channels); every change goes through Server Actions. */
 
-type View = "day" | "week" | "month";
+type Dialog =
+  | { kind: "connect"; reconnect?: ChannelView }
+  | { kind: "rename"; channel: ChannelView }
+  | { kind: "deleteChannel"; channel: ChannelView }
+  | { kind: "stats"; post: PostView }
+  | { kind: "ai" };
 
-const DEFAULT_CHANNELS = ["li-northwind", "x-northwind"];
-const AI_DRAFT =
-  "Three things we learned moving our marketing into one customer record:\n\n1. Fewer tabs, faster answers\n2. Every touchpoint lands on the same timeline\n3. Owning the data beats renting it";
+type OptimisticOp = { type: "move"; id: string; scheduledAt: Date } | { type: "remove"; id: string };
 
-/** Reads `?compose=1` (needs its own Suspense boundary: useSearchParams under Cache Components). */
-function ComposeParam({ onCompose }: { onCompose: () => void }) {
-  const params = useSearchParams();
-  const want = params.get("compose") === "1";
-  useEffect(() => {
-    if (want) onCompose();
-  }, [want, onCompose]);
-  return null;
+/* "Hide in calendar" is a per-browser view preference kept in localStorage. */
+const HIDDEN_KEY = "mrkt.social.hidden";
+const hiddenListeners = new Set<() => void>();
+function subscribeHidden(cb: () => void) {
+  hiddenListeners.add(cb);
+  window.addEventListener("storage", cb);
+  return () => {
+    hiddenListeners.delete(cb);
+    window.removeEventListener("storage", cb);
+  };
+}
+function readHidden(): string {
+  try {
+    return localStorage.getItem(HIDDEN_KEY) ?? "[]";
+  } catch {
+    return "[]";
+  }
+}
+function useHiddenChannels(): [Set<string>, (id: string) => void] {
+  const raw = useSyncExternalStore(subscribeHidden, readHidden, () => "[]");
+  const hidden = useMemo(() => {
+    try {
+      const v = JSON.parse(raw) as unknown;
+      return new Set(Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
+    } catch {
+      return new Set<string>();
+    }
+  }, [raw]);
+  const toggle = (id: string) => {
+    const s = new Set(hidden);
+    if (s.has(id)) s.delete(id);
+    else s.add(id);
+    try {
+      localStorage.setItem(HIDDEN_KEY, JSON.stringify([...s]));
+    } catch {
+      /* private mode: preference is not kept */
+    }
+    hiddenListeners.forEach((l) => l());
+  };
+  return [hidden, toggle];
 }
 
-const ADD_NETWORKS: Network[] = ["linkedin", "x", "instagram", "threads", "bluesky", "youtube", "mastodon", "facebook"];
-
-function AddChannelDialog({ onClose, onPick }: { onClose: () => void; onPick: (n: Network) => void }) {
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
-  return (
-    <div className="fixed inset-0 z-50 grid place-items-center p-4" role="dialog" aria-modal="true" aria-label="Add a channel">
-      <div className="absolute inset-0 animate-fade-in bg-[var(--o-scrim)] backdrop-blur-[6px] backdrop-saturate-[1.2]" onClick={onClose} aria-hidden />
-      <div className="relative w-[560px] max-w-full animate-pop rounded-[18px] bg-[var(--o-float-face)] p-6 shadow-[var(--sh-o-menu)] backdrop-blur-[28px] backdrop-saturate-[1.5]">
-        <div className="flex items-center">
-          <h2 className="text-[20px] leading-7 font-semibold">Add a channel</h2>
-          <button type="button" onClick={onClose} aria-label="Close" className="ml-auto grid size-8 place-items-center rounded-[9px] text-[var(--o-ink-3)] hover:bg-[var(--o-hover)]">
-            <X size={16} />
-          </button>
-        </div>
-        <p className="mt-1 text-[13px] text-[var(--o-ink-2)]">Pick a network. You sign in on its own page; MRKT never sees your password.</p>
-        <div className="mt-5 grid grid-cols-2 gap-2.5 sm:grid-cols-4">
-          {ADD_NETWORKS.map((n) => (
-            <button
-              key={n}
-              type="button"
-              onClick={() => onPick(n)}
-              className="flex h-[100px] flex-col items-center justify-center gap-2.5 rounded-[8px] bg-white text-[14px] font-medium shadow-[var(--sh-o-panel)] transition-[box-shadow,scale] duration-150 hover:shadow-[inset_0_0_0_1px_#8e4ec6] active:scale-[0.97]"
-            >
-              <span className="grid size-8 place-items-center rounded-full bg-[var(--o-fill)]">
-                <NetworkGlyph network={n} size={18} />
-              </span>
-              {NETWORKS[n].label}
-            </button>
-          ))}
-        </div>
-      </div>
-    </div>
-  );
-}
-
-export function SocialCalendar() {
+export function SocialCalendar({
+  view,
+  date,
+  timezone,
+  serverNow,
+  channels,
+  posts,
+  compose,
+  siteDomain,
+}: {
+  view: CalendarView;
+  /** Cursor day, "YYYY-MM-DD" in the workspace zone. */
+  date: string;
+  timezone: string;
+  /** Request time, so the first render matches the server; the client clock takes over after mount. */
+  serverNow: Date;
+  channels: ChannelView[];
+  posts: PostView[];
+  compose: boolean;
+  siteDomain: string;
+}) {
   const { toast } = useToast();
   const router = useRouter();
-  const pathname = usePathname();
-  const [posts, setPosts] = useState<SocialPost[]>(SOCIAL_POSTS);
-  const [channels, setChannels] = useState<Channel[]>(CHANNELS);
-  const [view, setView] = useState<View>("week");
-  const [cursor, setCursor] = useState<Date>(TODAY);
-  const [hidden, setHidden] = useState<Set<string>>(() => new Set());
+  const [navPending, startNav] = useTransition();
+  const [, startAction] = useTransition();
+  const [now, setNow] = useState<Date>(serverNow);
+  const [hidden, toggleHidden] = useHiddenChannels();
   const [composer, setComposer] = useState<ComposerInit | null>(null);
   const [draggingId, setDraggingId] = useState<string | null>(null);
-  const [addOpen, setAddOpen] = useState(false);
-  const seq = useRef(0);
+  const [dialog, setDialog] = useState<Dialog | null>(null);
+  const [busy, setBusy] = useState<Set<string>>(() => new Set());
+  const [deleting, startDelete] = useTransition();
 
-  const visible = useMemo(() => posts.filter((p) => !hidden.has(p.channelId)).sort((a, b) => a.at.localeCompare(b.at)), [posts, hidden]);
-  const weekStart = startOfWeek(cursor);
-
-  const openCreate = useCallback((at: Date = parse(COMPOSER_DEFAULT_AT), text = COMPOSER_DEFAULT_TEXT, tag?: ComposerInit["tag"]) => {
-    setComposer((c) => c ?? { mode: "create", at, channelIds: DEFAULT_CHANNELS, text, tag: tag ?? "Launch" });
+  // Real clock: the first render uses the request time (no hydration mismatch); right after mount
+  // the browser clock takes over and ticks every 30 s.
+  useEffect(() => {
+    const tick = () => setNow(new Date());
+    const first = setTimeout(tick, 0);
+    const t = setInterval(tick, 30_000);
+    return () => {
+      clearTimeout(first);
+      clearInterval(t);
+    };
   }, []);
-  const openFromUrl = useCallback(() => openCreate(), [openCreate]);
 
-  const closeComposer = useCallback(() => {
+  const nowWall = toWall(now, timezone);
+  const cursor = parseDayKey(date) ?? startOfDay(nowWall);
+  const weekStart = startOfWeek(cursor);
+  const channelMap = useMemo(() => new Map(channels.map((c) => [c.id, c])), [channels]);
+  const groups = useMemo(() => [...new Set(channels.map((c) => c.group).filter((g): g is string => !!g))], [channels]);
+
+  const [optimistic, applyOptimistic] = useOptimistic(posts, (state: PostView[], op: OptimisticOp) =>
+    op.type === "remove" ? state.filter((p) => p.id !== op.id) : state.map((p) => (p.id === op.id ? { ...p, scheduledAt: op.scheduledAt } : p)),
+  );
+
+  const calPosts: CalPost[] = useMemo(
+    () =>
+      optimistic
+        .filter((p) => !hidden.has(p.channelId))
+        .map((p) => ({ ...p, at: toWall(p.scheduledAt, timezone) }))
+        .sort((a, b) => a.at.getTime() - b.at.getTime()),
+    [optimistic, hidden, timezone],
+  );
+
+  // While a queued post is due (just posted, or its time came), refresh until the job has run.
+  const dueSoon = optimistic.some((p) => p.state === "queue" && p.scheduledAt.getTime() <= now.getTime() + 5_000 && p.scheduledAt.getTime() > now.getTime() - 15 * 60_000);
+  useEffect(() => {
+    if (!dueSoon) return;
+    const t = setTimeout(() => router.refresh(), 4_000);
+    return () => clearTimeout(t);
+  }, [dueSoon, posts, router]);
+
+  const href = (v: CalendarView, c: Date) => `/app/social?view=${v}&date=${dayKeyOf(c)}`;
+  const go = (v: CalendarView, c: Date) => startNav(() => router.push(href(v, c), { scroll: false }));
+
+  /* ---------------- composer ---------------- */
+
+  const okChannels = channels.filter((c) => c.status === "ok");
+  const createInit = (at?: Date, text = ""): ComposerInit => {
+    let start = at ?? nextSlot(nowWall);
+    // A slot in the current hour starts a few minutes from now instead of in the past.
+    if (start.getTime() < nowWall.getTime()) {
+      const n = new Date(nowWall.getTime() + 5 * 60_000);
+      start = wallDate(n.getUTCFullYear(), n.getUTCMonth(), n.getUTCDate(), n.getUTCHours(), Math.ceil(n.getUTCMinutes() / 5) * 5);
+    }
+    return { mode: "create", at: start, channelIds: okChannels.length === 1 ? [okChannels[0].id] : [], text, tag: null };
+  };
+  const openCreate = (at?: Date, text = "") => setComposer((c) => c ?? createInit(at, text));
+
+  // `?compose=1` (command menu, links) opens the composer; adjust state when the param turns on.
+  const [composeSeen, setComposeSeen] = useState(false);
+  if (compose !== composeSeen) {
+    setComposeSeen(compose);
+    if (compose && !composer) setComposer(createInit());
+  }
+
+  const closeComposer = () => {
     setComposer(null);
-    if (new URLSearchParams(window.location.search).has("compose")) router.replace(pathname, { scroll: false });
-  }, [router, pathname]);
-
-  const step = (dir: 1 | -1) => {
-    if (view === "day") setCursor((c) => addDays(c, dir));
-    else if (view === "week") setCursor((c) => addDays(c, 7 * dir));
-    else setCursor((c) => new Date(c.getFullYear(), c.getMonth() + dir, 1));
+    if (compose) router.replace(href(view, cursor), { scroll: false });
   };
 
-  const label = view === "day" ? dayLabel(cursor) : view === "week" ? weekLabel(weekStart) : monthLabel(cursor);
+  const onSaved = (r: ComposerSaved) => {
+    setComposer(null);
+    toast(r.message);
+    const range = visibleRange(view, cursor);
+    const inView = r.at.getTime() >= range.from.getTime() && r.at.getTime() < range.to.getTime();
+    if (!inView || compose) go(view, startOfDay(r.at));
+  };
+
+  /* ---------------- cards ---------------- */
 
   const actions: CardActions = {
     onOpen: (p) =>
-      setComposer({ mode: "edit", postId: p.id, at: parse(p.at), channelIds: [p.channelId], text: p.text, tag: p.tag, state: p.state, method: p.method }),
-    onDuplicate: (p) => {
-      const base = parse(p.at);
-      let at = new Date(base.getFullYear(), base.getMonth(), base.getDate(), base.getHours() + 1, base.getMinutes());
-      if (at.getTime() < NOW.getTime()) at = new Date(NOW.getFullYear(), NOW.getMonth(), NOW.getDate(), NOW.getHours() + 1);
-      seq.current += 1;
-      setPosts((ps) => [...ps, { ...p, id: `dup-${seq.current}`, at: toNaive(at), state: "draft", method: "web", error: undefined }]);
-      toast(`Duplicated as a draft for ${WEEKDAYS_SHORT[weekdayIndex(at)]} ${clock(at)}`);
-    },
-    onStats: (p) => {
-      const h = hashString(p.id);
-      toast(`${formatNumber(800 + (h % 4200))} impressions · ${formatNumber(12 + (h % 180))} clicks`);
-    },
-    onDelete: (p) => {
-      setPosts((ps) => ps.filter((x) => x.id !== p.id));
-      toast("Post deleted");
-    },
+      setComposer({
+        mode: "edit",
+        postId: p.id,
+        at: p.at,
+        channelIds: [p.channelId],
+        text: p.text,
+        tag: p.tag,
+        state: p.state,
+        method: p.method,
+        repeat: p.repeat,
+        error: p.error,
+        externalUrl: p.externalUrl,
+      }),
+    onDuplicate: (p) =>
+      startAction(async () => {
+        const res = await duplicatePostAction({ id: p.id });
+        if ("error" in res) return toast(res.error);
+        const at = toWall(new Date(res.scheduledAt), timezone);
+        toast(`Duplicated as a draft for ${WEEKDAYS_SHORT[weekdayIndex(at)]} ${clock(at)}`);
+      }),
+    onStats: (p) => setDialog({ kind: "stats", post: p }),
+    onDelete: (p) =>
+      startAction(async () => {
+        applyOptimistic({ type: "remove", id: p.id });
+        const res = await deletePostAction({ id: p.id });
+        toast("error" in res ? res.error : p.state === "published" ? "Post removed from the calendar (it stays live on the network)" : "Post deleted");
+      }),
   };
 
   const drag: DragApi = {
@@ -145,81 +242,68 @@ export function SocialCalendar() {
     onDragEnd: () => setDraggingId(null),
     onDrop: (id, day, hour) => {
       setDraggingId(null);
-      const post = posts.find((p) => p.id === id);
+      const post = calPosts.find((p) => p.id === id);
       if (!post) return;
-      const from = parse(post.at);
-      const to = new Date(day.getFullYear(), day.getMonth(), day.getDate(), hour ?? from.getHours(), from.getMinutes());
+      const from = post.at;
+      const to = wallDate(day.getUTCFullYear(), day.getUTCMonth(), day.getUTCDate(), hour ?? from.getUTCHours(), from.getUTCMinutes());
       if (to.getTime() === from.getTime()) return;
-      if (to.getTime() < NOW.getTime()) {
+      const real = fromWall(to, timezone);
+      if (real.getTime() < Date.now()) {
         toast("Pick a time that hasn't passed");
         return;
       }
-      setPosts((ps) => ps.map((p) => (p.id === id ? { ...p, at: toNaive(to), state: p.state === "error" ? "queue" : p.state, error: undefined } : p)));
-      toast(`Rescheduled to ${WEEKDAYS_SHORT[weekdayIndex(to)]} ${clock(to)}`);
+      startAction(async () => {
+        applyOptimistic({ type: "move", id, scheduledAt: real });
+        const res = await reschedulePostAction({ id, scheduledAt: real.toISOString() });
+        if ("error" in res) {
+          toast(res.error);
+          router.refresh(); // the post may have changed elsewhere; resync after the optimistic move reverts
+        } else toast(`Rescheduled to ${WEEKDAYS_SHORT[weekdayIndex(to)]} ${clock(to)}`);
+      });
     },
   };
 
-  const submit = (r: ComposerResult) => {
-    const at = toNaive(r.at);
-    const make = (channelId: string): SocialPost => {
-      seq.current += 1;
-      return {
-        id: `new-${seq.current}`,
-        channelId,
-        text: r.texts[channelId],
-        at,
-        state: r.kind === "draft" ? "draft" : r.kind === "now" ? "published" : "queue",
-        tag: r.tag,
-        method: "web",
-      };
-    };
-    if (r.kind === "update" && r.postId) {
-      const [first, ...rest] = r.channelIds;
-      setPosts((ps) => [
-        ...ps.map((p) => (p.id === r.postId ? { ...p, channelId: first, text: r.texts[first], at, tag: r.tag, state: p.state === "error" ? "queue" : p.state, error: undefined } : p)),
-        ...rest.map(make),
-      ]);
-      toast("Post updated");
-    } else {
-      setPosts((ps) => [...ps, ...r.channelIds.map(make)]);
-      const n = r.channelIds.length;
-      toast(r.kind === "draft" ? "Saved as draft" : r.kind === "now" ? `Posted to ${n} ${n === 1 ? "channel" : "channels"}` : "Added to calendar");
-    }
-    setCursor(startOfDay(r.at));
-    closeComposer();
+  /* ---------------- channels ---------------- */
+
+  const withBusy = (id: string, fn: () => Promise<void>) => {
+    setBusy((b) => new Set(b).add(id));
+    startAction(async () => {
+      await fn();
+      setBusy((b) => {
+        const s = new Set(b);
+        s.delete(id);
+        return s;
+      });
+    });
   };
 
-  const toggleHidden = (id: string) =>
-    setHidden((h) => {
-      const s = new Set(h);
-      if (s.has(id)) s.delete(id);
-      else s.add(id);
-      return s;
-    });
+  const menu: ChannelMenuApi = {
+    onToggleHidden: (c) => toggleHidden(c.id),
+    onRename: (c) => setDialog({ kind: "rename", channel: c }),
+    onReconnect: (c) => setDialog({ kind: "connect", reconnect: c }),
+    onDelete: (c) => setDialog({ kind: "deleteChannel", channel: c }),
+    onToggleDisabled: (c) =>
+      withBusy(c.id, async () => {
+        const disable = c.status !== "disabled";
+        const res = await setChannelDisabledAction({ id: c.id, disabled: disable });
+        toast("error" in res ? res.error : disable ? `Disabled ${c.name}` : `Enabled ${c.name}`);
+      }),
+  };
 
+  const label = view === "day" ? dayLabel(cursor) : view === "week" ? weekLabel(weekStart) : monthLabel(cursor);
   const filterable = channels.filter((c) => c.status !== "disabled");
+  const aiLimit = okChannels.length ? Math.min(...okChannels.map((c) => c.limit)) : 300;
 
   return (
-    <div className="flex h-[calc(100dvh-48px)] gap-px bg-[var(--o-line)] md:h-[calc(100dvh-16px)]">
-      <Suspense fallback={null}>
-        <ComposeParam onCompose={openFromUrl} />
-      </Suspense>
-
+    <div className="flex h-full min-h-[480px] gap-px bg-[var(--o-line)]">
       <ChannelsPanel
         channels={channels}
         hidden={hidden}
+        busy={busy}
         onCreate={() => openCreate()}
-        onAi={() => openCreate(parse(COMPOSER_DEFAULT_AT), AI_DRAFT, "Blog")}
-        onAddChannel={() => setAddOpen(true)}
-        onReconnect={(c) => {
-          setChannels((cs) => cs.map((x) => (x.id === c.id ? { ...x, status: "ok" } : x)));
-          toast(`Reconnected ${c.name} on ${NETWORKS[c.network].label}`);
-        }}
-        onToggleDisabled={(c) => {
-          setChannels((cs) => cs.map((x) => (x.id === c.id ? { ...x, status: x.status === "disabled" ? "ok" : "disabled" } : x)));
-          toast(c.status === "disabled" ? `Enabled ${c.name}` : `Disabled ${c.name}`);
-        }}
-        onToggleHidden={(c) => toggleHidden(c.id)}
+        onAi={() => setDialog({ kind: "ai" })}
+        onAddChannel={() => setDialog({ kind: "connect" })}
+        menu={menu}
       />
 
       <section className="flex min-w-0 flex-1 flex-col bg-white">
@@ -228,16 +312,23 @@ export function SocialCalendar() {
           <div className="flex h-[42px] gap-px overflow-hidden rounded-[8px] border border-[var(--o-line-2)] bg-[var(--o-line-2)] text-[14px]">
             <button
               type="button"
-              onClick={() => step(-1)}
+              onClick={() => go(view, stepCursor(view, cursor, -1))}
               aria-label={`Previous ${view}`}
               className="grid place-items-center bg-white px-3 transition-colors hover:bg-[#171717] hover:text-white"
             >
               <CaretLeft size={16} />
             </button>
-            <span className="grid min-w-[200px] place-items-center bg-white px-3 font-medium tabular-nums max-sm:min-w-[150px] max-sm:text-[13px]">{label}</span>
+            <span
+              className={cn(
+                "grid min-w-[200px] place-items-center bg-white px-3 font-medium tabular-nums transition-opacity max-sm:min-w-[150px] max-sm:text-[13px]",
+                navPending && "opacity-60",
+              )}
+            >
+              {label}
+            </span>
             <button
               type="button"
-              onClick={() => step(1)}
+              onClick={() => go(view, stepCursor(view, cursor, 1))}
               aria-label={`Next ${view}`}
               className="grid place-items-center bg-white px-3 transition-colors hover:bg-[#171717] hover:text-white"
             >
@@ -246,19 +337,19 @@ export function SocialCalendar() {
           </div>
           <button
             type="button"
-            onClick={() => setCursor(TODAY)}
+            onClick={() => go(view, startOfDay(toWall(new Date(), timezone)))}
             className="h-[42px] rounded-[8px] border border-[var(--o-line-2)] px-4 text-[14px] font-medium transition-colors hover:bg-[var(--o-hover)]"
           >
             Today
           </button>
           <div role="tablist" aria-label="Calendar view" className="flex rounded-[8px] border border-[var(--o-line-2)] p-1 text-[14px] font-medium">
-            {(["day", "week", "month"] as View[]).map((v) => (
+            {(["day", "week", "month"] as CalendarView[]).map((v) => (
               <button
                 key={v}
                 type="button"
                 role="tab"
                 aria-selected={view === v}
-                onClick={() => setView(v)}
+                onClick={() => go(v, cursor)}
                 className={cn(
                   "w-[74px] rounded-[6px] py-1.5 text-center capitalize transition-colors max-sm:w-[58px]",
                   view === v ? "bg-[#171717] text-white" : "text-[var(--o-ink-2)] hover:text-[var(--o-ink)]",
@@ -293,6 +384,14 @@ export function SocialCalendar() {
             </div>
             <button
               type="button"
+              onClick={() => setDialog({ kind: "connect" })}
+              className="flex h-[42px] items-center gap-1.5 rounded-[8px] border border-[var(--o-line-2)] px-4 text-[14px] font-medium transition-colors hover:bg-[var(--o-hover)] xl:hidden"
+            >
+              <Plus size={16} />
+              <span className="max-sm:hidden">Channel</span>
+            </button>
+            <button
+              type="button"
               onClick={() => openCreate()}
               className="flex h-[42px] items-center gap-1.5 rounded-[8px] bg-[#171717] px-4 text-[14px] font-medium text-white hover:bg-[#171717]/85 xl:hidden"
             >
@@ -302,41 +401,104 @@ export function SocialCalendar() {
           </div>
         </div>
 
-        {view === "month" ? (
-          <MonthView
-            month={cursor}
-            posts={visible}
-            actions={actions}
-            drag={drag}
-            onSlot={(at) => openCreate(at)}
-            onShowDay={(d) => {
-              setCursor(d);
-              setView("day");
-            }}
-          />
-        ) : (
-          <WeekView
-            days={view === "day" ? [startOfDay(cursor)] : Array.from({ length: 7 }, (_, i) => addDays(weekStart, i))}
-            posts={visible}
-            actions={actions}
-            drag={drag}
-            onSlot={(at) => openCreate(at)}
-          />
-        )}
+        <div className={cn("flex min-h-0 flex-1 flex-col transition-opacity duration-150", navPending && "opacity-60")}>
+          {view === "month" ? (
+            <MonthView
+              month={cursor}
+              posts={calPosts}
+              channels={channelMap}
+              now={nowWall}
+              actions={actions}
+              drag={drag}
+              onSlot={(at) => openCreate(at)}
+              onShowDay={(d) => go("day", d)}
+            />
+          ) : (
+            <WeekView
+              days={view === "day" ? [startOfDay(cursor)] : Array.from({ length: 7 }, (_, i) => addDays(weekStart, i))}
+              posts={calPosts}
+              channels={channelMap}
+              now={nowWall}
+              actions={actions}
+              drag={drag}
+              onSlot={(at) => openCreate(at)}
+            />
+          )}
+        </div>
       </section>
 
-      {composer && <Composer key={composer.postId ?? "new"} init={composer} channels={channels} onClose={closeComposer} onSubmit={submit} onDelete={(id) => {
-        setPosts((ps) => ps.filter((p) => p.id !== id));
-        toast("Post deleted");
-        closeComposer();
-      }} />}
+      {composer && (
+        <Composer
+          key={composer.postId ?? "new"}
+          init={composer}
+          channels={channels}
+          timezone={timezone}
+          now={nowWall}
+          siteDomain={siteDomain}
+          onClose={closeComposer}
+          onSaved={onSaved}
+          onDelete={(id) =>
+            startAction(async () => {
+              applyOptimistic({ type: "remove", id });
+              setComposer(null);
+              const res = await deletePostAction({ id });
+              toast("error" in res ? res.error : "Post deleted");
+            })
+          }
+        />
+      )}
 
-      {addOpen && (
-        <AddChannelDialog
-          onClose={() => setAddOpen(false)}
-          onPick={(n) => {
-            setAddOpen(false);
-            toast(`Opening ${NETWORKS[n].label} to connect a channel`);
+      {dialog?.kind === "connect" && (
+        <ConnectDialog
+          reconnect={dialog.reconnect}
+          groups={groups}
+          onClose={() => setDialog(null)}
+          onConnected={(message) => {
+            setDialog(null);
+            toast(message);
+          }}
+        />
+      )}
+      {dialog?.kind === "rename" && (
+        <RenameDialog
+          channel={dialog.channel}
+          groups={groups}
+          onClose={() => setDialog(null)}
+          onSaved={() => {
+            setDialog(null);
+            toast("Channel updated");
+          }}
+        />
+      )}
+      {dialog?.kind === "deleteChannel" && (
+        <ConfirmDialog
+          title={`Delete ${dialog.channel.name}?`}
+          confirmLabel="Delete channel"
+          pending={deleting}
+          onClose={() => setDialog(null)}
+          onConfirm={() => {
+            const c = dialog.channel;
+            startDelete(async () => {
+              const res = await deleteChannelAction({ id: c.id });
+              setDialog(null);
+              toast("error" in res ? res.error : `Deleted ${c.name} and ${res.posts} ${res.posts === 1 ? "post" : "posts"}`);
+            });
+          }}
+        >
+          This removes the {NETWORKS[dialog.channel.network].label} channel, its stored credentials and every post on it from MRKT, including scheduled ones. Posts already live on {NETWORKS[dialog.channel.network].label} stay
+          there.
+        </ConfirmDialog>
+      )}
+      {dialog?.kind === "stats" && (
+        <StatsDialog post={dialog.post} channel={channelMap.get(dialog.post.channelId)} timezone={timezone} onClose={() => setDialog(null)} />
+      )}
+      {dialog?.kind === "ai" && (
+        <AiDraftDialog
+          limit={aiLimit}
+          onClose={() => setDialog(null)}
+          onDraft={(text) => {
+            setDialog(null);
+            openCreate(undefined, text);
           }}
         />
       )}

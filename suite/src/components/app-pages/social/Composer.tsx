@@ -2,12 +2,15 @@
 
 import {
   ArrowCounterClockwise,
+  ArrowSquareOut,
   CaretDown,
+  CaretLeft,
+  CaretRight,
   ChatCircle,
   Check,
+  CircleNotch,
   Globe,
   Heart,
-  Image as ImageIcon,
   Link as LinkIcon,
   ListBullets,
   PaperPlaneRight,
@@ -19,38 +22,50 @@ import {
   TextUnderline,
   ThumbsUp,
   Trash,
+  Warning,
   X,
 } from "@phosphor-icons/react";
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, useTransition, type ReactNode } from "react";
 import { cn } from "@/lib/cn";
-import { NOW } from "@/lib/mock/now";
-import { DEFAULT_TAG_COLOR, METHODS, NETWORKS, TAGS, type Channel, type Method, type PostState, type TagName } from "@/lib/mock/social";
+import { useToast } from "@/components/app/Toast";
+import { aiRewriteAction, savePostAction } from "@/app/app/social/actions";
+import {
+  DEFAULT_TAG_COLOR,
+  METHODS,
+  NETWORKS,
+  REPEAT_LABELS,
+  TAG_NAMES,
+  TAGS,
+  tagColor,
+  textLength,
+  type ChannelView,
+  type Method,
+  type Network,
+  type PostState,
+  type Repeat as RepeatRule,
+} from "./config";
 import { ChannelAvatar, NetworkGlyph } from "./network";
-import { addDays, HOURS, isPastSlot, slotLabel, TODAY, WEEKDAYS_SHORT, weekdayIndex } from "./dates";
+import { addDays, DEFAULT_HOURS, fromWall, isPastSlot, slotLabel, startOfDay, wallDate, WEEKDAYS_SHORT, weekdayIndex } from "./dates";
 
-/* Postiz composer, light (SITE_SPEC 7.12, research/postiz.md §5.3B). */
+/* Postiz composer, light (SITE_SPEC 7.12, research/postiz.md §5.3B). Saves through Server Actions. */
 
 export type ComposerInit = {
   mode: "create" | "edit";
   postId?: string;
+  /** Wall date in the workspace zone. */
   at: Date;
   channelIds: string[];
   text: string;
-  tag?: TagName;
+  tag: string | null;
   state?: PostState;
   method?: Method;
+  repeat?: RepeatRule | null;
+  error?: string | null;
+  externalUrl?: string | null;
 };
 
-export type ComposerResult = {
-  kind: "schedule" | "draft" | "now" | "update";
-  postId?: string;
-  channelIds: string[];
-  texts: Record<string, string>;
-  at: Date;
-  tag?: TagName;
-};
+export type ComposerSaved = { message: string; at: Date };
 
-const count = (s: string) => [...s].length;
 
 /* Unicode bold / underline, the way social networks show "formatting" in plain text. */
 function toBold(s: string): string {
@@ -121,35 +136,47 @@ function ToolButton({ label, onClick, children, active }: { label: string; onCli
 export function Composer({
   init,
   channels,
+  timezone,
+  now,
+  siteDomain,
   onClose,
-  onSubmit,
+  onSaved,
   onDelete,
 }: {
   init: ComposerInit;
-  channels: Channel[];
+  channels: ChannelView[];
+  timezone: string;
+  /** Current wall time in the workspace zone. */
+  now: Date;
+  siteDomain: string;
   onClose: () => void;
-  onSubmit: (r: ComposerResult) => void;
+  onSaved: (r: ComposerSaved) => void;
   onDelete: (postId: string) => void;
 }) {
+  const { toast } = useToast();
   const pickable = channels.filter((c) => c.status !== "disabled" || init.channelIds.includes(c.id));
-  const [selected, setSelected] = useState<string[]>(init.channelIds);
+  const [selected, setSelected] = useState<string[]>(init.channelIds.filter((id) => channels.some((c) => c.id === id)));
   const [tabChoice, setTab] = useState<string>("global");
   const [text, setText] = useState(init.text);
   const [overrides, setOverrides] = useState<Record<string, string>>({});
-  const [tag, setTag] = useState<TagName | undefined>(init.tag);
-  const [repeat, setRepeat] = useState("Never");
+  const [tag, setTag] = useState<string | null>(init.tag);
+  const [repeat, setRepeat] = useState<RepeatRule | null>(init.repeat ?? null);
   const [at, setAt] = useState<Date>(init.at);
-  const [media, setMedia] = useState(false);
+  const [weekOffset, setWeekOffset] = useState(0);
+  const [pending, startSave] = useTransition();
+  const [aiBusy, startAi] = useTransition();
   const area = useRef<HTMLTextAreaElement>(null);
   const { open: emojiOpen, setOpen: setEmojiOpen, ref: emojiRef } = usePopover();
+  const { open: aiOpen, setOpen: setAiOpen, ref: aiRef } = usePopover();
   const { open: tagOpen, setOpen: setTagOpen, ref: tagRef } = usePopover();
   const { open: repeatOpen, setOpen: setRepeatOpen, ref: repeatRef } = usePopover();
   const { open: dateOpen, setOpen: setDateOpen, ref: dateRef } = usePopover();
 
   const published = init.state === "published";
+  const editing = init.mode === "edit";
   // A removed channel can't stay the active tab.
   const tab = tabChoice !== "global" && !selected.includes(tabChoice) ? "global" : tabChoice;
-  const selChannels = selected.map((id) => channels.find((c) => c.id === id)!).filter(Boolean);
+  const selChannels = selected.map((id) => channels.find((c) => c.id === id)).filter((c): c is ChannelView => !!c);
   const activeChannel = tab === "global" ? null : selChannels.find((c) => c.id === tab) ?? null;
   const value = activeChannel ? (overrides[activeChannel.id] ?? text) : text;
   const textFor = (id: string) => overrides[id] ?? text;
@@ -184,7 +211,7 @@ export function Composer({
     });
   };
 
-  const limits = selChannels.map((c) => ({ c, n: count(textFor(c.id)), limit: NETWORKS[c.network].limit }));
+  const limits = selChannels.map((c) => ({ c, n: textLength(textFor(c.id), c.network), limit: c.limit }));
   const shown = activeChannel
     ? limits.find((l) => l.c.id === activeChannel.id)
     : limits.length
@@ -192,20 +219,76 @@ export function Composer({
       : null;
   const anyOver = limits.some((l) => l.n > l.limit);
   const tightest = limits.length ? Math.min(...limits.map((l) => l.limit)) : null;
+  const unready = selChannels.filter((c) => c.status !== "ok");
 
-  const previewChannel: Channel | null = activeChannel ?? selChannels.find((c) => c.network === "linkedin") ?? selChannels[0] ?? null;
-
-  const submit = (kind: ComposerResult["kind"]) => {
-    const texts: Record<string, string> = {};
-    for (const c of selChannels) texts[c.id] = textFor(c.id);
-    onSubmit({ kind, postId: init.postId, channelIds: selected, texts, at: kind === "now" ? NOW : at, tag });
-  };
+  const previewChannel: ChannelView | null = activeChannel ?? selChannels.find((c) => c.network === "linkedin") ?? selChannels[0] ?? null;
 
   const noChannel = selected.length === 0;
-  const empty = text.trim() === "" && Object.values(overrides).every((v) => v.trim() === "");
+  const empty = selChannels.length > 0 ? selChannels.every((c) => textFor(c.id).trim() === "") : text.trim() === "";
+  const pastTime = at.getTime() < now.getTime() - 60_000;
 
-  const dayOptions = useMemo(() => Array.from({ length: 7 }, (_, i) => addDays(TODAY, i)), []);
+  const submit = (intent: "draft" | "schedule" | "now") => {
+    const texts: Record<string, string> = {};
+    for (const c of selChannels) texts[c.id] = textFor(c.id);
+    startSave(async () => {
+      const res = await savePostAction({
+        postId: init.postId,
+        channelIds: selected,
+        texts,
+        tag,
+        repeat,
+        intent,
+        scheduledAt: fromWall(at, timezone).toISOString(),
+      });
+      if ("error" in res) {
+        toast(res.error);
+        return;
+      }
+      const n = selected.length;
+      const where = `${n} ${n === 1 ? "channel" : "channels"}`;
+      const message =
+        intent === "draft"
+          ? editing && init.state === "queue"
+            ? "Moved to drafts"
+            : "Saved as draft"
+          : intent === "now"
+            ? `Posting to ${where} now`
+            : editing && init.state === "queue"
+              ? "Post updated"
+              : "Added to calendar";
+      onSaved({ message, at: intent === "now" ? now : at });
+    });
+  };
+
+  /** AI rewrite into the global text or a channel's override. */
+  const rewrite = (targets: ChannelView[] | null, mode: "rewrite" | "shorten", network: Network, limit: number) => {
+    const source = targets?.length ? textFor(targets[0].id) : value;
+    setAiOpen(false);
+    startAi(async () => {
+      const res = await aiRewriteAction({ text: source, network, limit, mode });
+      if ("error" in res) {
+        toast(res.error);
+        return;
+      }
+      if (targets?.length) setOverrides((o) => ({ ...o, ...Object.fromEntries(targets.map((c) => [c.id, res.text])) }));
+      else setValue(res.text);
+      toast(mode === "shorten" ? "Shortened with AI" : `Rewritten for ${NETWORKS[network].label}`);
+    });
+  };
+  const aiNetworks = [...new Set((activeChannel ? [activeChannel] : selChannels).map((c) => c.network))];
+
+  const weekStart = addDays(startOfDay(now), weekOffset * 7);
+  const dayOptions = Array.from({ length: 7 }, (_, i) => addDays(weekStart, i));
   const timeOptions = [8, 9, 10, 12, 15, 17, 19];
+  const busy = pending || aiBusy;
+  const primaryLabel = noChannel ? "Select a channel above" : editing && init.state === "queue" ? "Update" : "Add to calendar";
+  const blockReason = anyOver
+    ? "The text is over a channel's limit"
+    : unready.length
+      ? `${unready[0].name} isn't connected; save a draft or reconnect it`
+      : pastTime
+        ? "Pick a time that hasn't passed"
+        : undefined;
 
   return (
     <div className="fixed inset-0 z-50 p-3 sm:p-10" role="dialog" aria-modal="true" aria-label={init.mode === "edit" ? "Edit post" : "Create post"}>
@@ -215,8 +298,8 @@ export function Composer({
           {/* Editor column */}
           <section className="flex min-w-0 flex-1 flex-col border-r border-[var(--o-line)]">
             <header className="flex h-[65px] shrink-0 items-center gap-3 border-b border-[var(--o-line)] px-5 text-[20px] font-semibold">
-              {init.mode === "edit" ? (published ? "Published post" : "Edit post") : "Create post"}
-              {init.mode === "edit" && init.method && (
+              {editing ? (published ? "Published post" : "Edit post") : "Create post"}
+              {editing && init.method && (
                 <span
                   className="rounded-full px-1.5 text-[10px] leading-4 font-bold text-white uppercase"
                   style={{ background: METHODS[init.method].color }}
@@ -240,7 +323,8 @@ export function Composer({
                       key={c.id}
                       type="button"
                       aria-pressed={on}
-                      title={`${c.name} · ${NETWORKS[c.network].label}`}
+                      disabled={published}
+                      title={`${c.name} · ${NETWORKS[c.network].label}${c.status === "reconnect" ? " · not connected" : ""}`}
                       onClick={() => setSelected((s) => (on ? s.filter((x) => x !== c.id) : [...s, c.id]))}
                       className={cn(
                         "group/pick relative rounded-full border-2 p-0.5 transition-[border-color] duration-150",
@@ -261,10 +345,21 @@ export function Composer({
                   );
                 })}
               </div>
-              {selChannels.some((c) => c.status === "reconnect") && (
+              {pickable.length === 0 && (
+                <p className="-mt-2 px-5 pb-3 text-[13px] text-[var(--o-ink-2)]">No channels yet. Add one from the Channels panel (Bluesky, Mastodon or a webhook) to publish; you can still save a draft once one exists.</p>
+              )}
+              {!published && unready.length > 0 && (
                 <p className="-mt-2 px-5 pb-3 text-xs text-[#c0362c]">
-                  {selChannels.find((c) => c.status === "reconnect")!.name} needs reconnecting before this post can go out.
+                  {unready.length === 1 ? `${unready[0].name} isn't connected` : `${unready.length} selected channels aren't connected`}, so this can only be saved as a draft. Reconnect from the channel menu to schedule it.
                 </p>
+              )}
+              {editing && init.error && init.state === "error" && (
+                <div className="mx-5 mb-4 flex items-start gap-2 rounded-[10px] bg-[rgba(192,54,44,.08)] px-3 py-2 text-[13px] text-[#c0362c]">
+                  <Warning size={16} className="mt-0.5 shrink-0" />
+                  <span>
+                    <b className="font-semibold">Publishing failed.</b> {init.error}
+                  </span>
+                </div>
               )}
 
               {/* Global / per-channel tabs */}
@@ -338,19 +433,6 @@ export function Composer({
                 className="mt-2 block min-h-[220px] w-full resize-none bg-transparent px-5 py-4 text-[15px] leading-6 outline-none placeholder:text-[var(--o-ink-4)]"
               />
 
-              {media && (
-                <div className="mx-5 mb-3 flex items-center gap-3 rounded-[10px] bg-[var(--o-fill)] p-2 pr-3 text-[13px]">
-                  <span className="h-10 w-14 rounded-[6px] bg-[linear-gradient(135deg,#8e4ec6,#d6409f)]" />
-                  <span className="min-w-0 flex-1">
-                    <span className="block truncate font-medium">launch-visual.png</span>
-                    <span className="text-xs text-[var(--o-ink-3)]">1200 × 675 · 184 KB</span>
-                  </span>
-                  <button type="button" onClick={() => setMedia(false)} aria-label="Remove image" className="grid size-7 place-items-center rounded-[6px] text-[var(--o-ink-3)] hover:bg-[var(--o-hover)]">
-                    <X size={14} />
-                  </button>
-                </div>
-              )}
-
               {/* Toolbar + counter */}
               <div className="flex flex-wrap items-center gap-1 px-5 pb-5">
                 <ToolButton label="Bold" onClick={() => transform(toBold)}>
@@ -374,7 +456,7 @@ export function Composer({
                 >
                   <ListBullets size={16} />
                 </ToolButton>
-                <ToolButton label="Link" onClick={() => transform((s) => s, " https://northwind.studio/blog")}>
+                <ToolButton label="Link" onClick={() => transform((s) => s, ` https://${siteDomain}`)}>
                   <LinkIcon size={16} />
                 </ToolButton>
                 <div ref={emojiRef} className="relative">
@@ -400,19 +482,35 @@ export function Composer({
                     </div>
                   )}
                 </div>
-                <ToolButton label={media ? "Remove image" : "Add image"} active={media} onClick={() => setMedia((m) => !m)}>
-                  <ImageIcon size={16} />
-                </ToolButton>
-                <ToolButton
-                  label="Shorten to fit every channel"
-                  onClick={() => {
-                    if (tightest === null || count(value) <= tightest) return;
-                    const chars = [...value];
-                    setValue(chars.slice(0, tightest - 1).join("").trimEnd() + "…");
-                  }}
-                >
-                  <Sparkle size={16} weight="fill" className="text-[#d6409f]" />
-                </ToolButton>
+                <div ref={aiRef} className="relative">
+                  <ToolButton label="Write with AI" active={aiOpen} onClick={() => !published && setAiOpen(!aiOpen)}>
+                    {aiBusy ? <CircleNotch size={16} className="animate-spin text-[#d6409f]" /> : <Sparkle size={16} weight="fill" className="text-[#d6409f]" />}
+                  </ToolButton>
+                  {aiOpen && (
+                    <div className={cn(menuPanel, "top-9 left-0 w-[250px]")}>
+                      {aiNetworks.map((n) => {
+                        const targets = activeChannel ? null : selChannels.filter((c) => c.network === n);
+                        const limit = Math.min(...(activeChannel ? [activeChannel.limit] : selChannels.filter((c) => c.network === n).map((c) => c.limit)));
+                        return (
+                          <button key={n} type="button" className={menuItem} onClick={() => rewrite(selChannels.length > 1 ? targets : null, "rewrite", n, limit)}>
+                            <NetworkGlyph network={n} size={14} />
+                            Rewrite for {NETWORKS[n].label}
+                          </button>
+                        );
+                      })}
+                      <button
+                        type="button"
+                        className={menuItem}
+                        disabled={!value.trim()}
+                        onClick={() => rewrite(null, "shorten", activeChannel?.network ?? previewChannel?.network ?? "x", (activeChannel ? activeChannel.limit : tightest) ?? 280)}
+                      >
+                        <Sparkle size={14} weight="fill" className="text-[#d6409f]" />
+                        Shorten to fit {(activeChannel ? activeChannel.limit : tightest) ? `${((activeChannel ? activeChannel.limit : tightest) ?? 280).toLocaleString("en-US")} characters` : "280 characters"}
+                      </button>
+                      {aiNetworks.length === 0 && <p className="px-2.5 pb-1 text-xs text-[var(--o-ink-3)]">Select channels to rewrite for their networks.</p>}
+                    </div>
+                  )}
+                </div>
 
                 {/* Limit-aware character counter */}
                 {shown && (
@@ -466,7 +564,7 @@ export function Composer({
             </header>
             <div className="min-h-0 flex-1 overflow-y-auto p-5">
               {previewChannel ? (
-                <Preview channel={previewChannel} text={textFor(previewChannel.id)} media={media} />
+                <Preview channel={previewChannel} text={textFor(previewChannel.id)} at={fromWall(at, timezone)} />
               ) : (
                 <p className="text-[13px] text-[var(--o-ink-3)]">Pick a channel to see how the post will look.</p>
               )}
@@ -478,20 +576,20 @@ export function Composer({
         <footer className="flex min-h-[84px] shrink-0 flex-wrap items-center gap-3 border-t border-[var(--o-line)] px-5 py-3">
           <div ref={tagRef} className="relative hidden sm:block">
             <button type="button" onClick={() => setTagOpen(!tagOpen)} className="flex h-11 items-center gap-2 rounded-[8px] px-3 text-[14px] font-medium hover:bg-[var(--o-hover)]">
-              <i className="size-2.5 rounded-full" style={{ background: tag ? TAGS[tag] : DEFAULT_TAG_COLOR }} />
+              <i className="size-2.5 rounded-full" style={{ background: tagColor(tag) }} />
               {tag ?? "No tag"}
               <CaretDown size={12} className="text-[var(--o-ink-3)]" />
             </button>
             {tagOpen && (
               <div className={cn(menuPanel, "bottom-12 left-0 w-44")}>
-                {(Object.keys(TAGS) as TagName[]).map((t) => (
+                {TAG_NAMES.map((t) => (
                   <button key={t} type="button" className={menuItem} onClick={() => (setTag(t), setTagOpen(false))}>
                     <i className="size-2.5 rounded-full" style={{ background: TAGS[t] }} />
                     {t}
                     {tag === t && <Check size={14} className="ml-auto text-[var(--o-accent)]" />}
                   </button>
                 ))}
-                <button type="button" className={menuItem} onClick={() => (setTag(undefined), setTagOpen(false))}>
+                <button type="button" className={menuItem} onClick={() => (setTag(null), setTagOpen(false))}>
                   <i className="size-2.5 rounded-full" style={{ background: DEFAULT_TAG_COLOR }} />
                   No tag
                   {!tag && <Check size={14} className="ml-auto text-[var(--o-accent)]" />}
@@ -502,21 +600,21 @@ export function Composer({
           <div ref={repeatRef} className="relative hidden sm:block">
             <button type="button" onClick={() => setRepeatOpen(!repeatOpen)} className="flex h-11 items-center gap-2 rounded-[8px] px-3 text-[14px] font-medium text-[var(--o-ink-2)] hover:bg-[var(--o-hover)]">
               <Repeat size={16} />
-              Repeat: {repeat.toLowerCase()}
+              Repeat: {REPEAT_LABELS[repeat ?? "never"].toLowerCase()}
             </button>
             {repeatOpen && (
               <div className={cn(menuPanel, "bottom-12 left-0 w-44")}>
-                {["Never", "Every day", "Every week", "Every month"].map((r) => (
-                  <button key={r} type="button" className={menuItem} onClick={() => (setRepeat(r), setRepeatOpen(false))}>
-                    {r}
-                    {repeat === r && <Check size={14} className="ml-auto text-[var(--o-accent)]" />}
+                {(["never", "day", "week", "month"] as const).map((r) => (
+                  <button key={r} type="button" className={menuItem} onClick={() => (setRepeat(r === "never" ? null : r), setRepeatOpen(false))}>
+                    {REPEAT_LABELS[r]}
+                    {(repeat ?? "never") === r && <Check size={14} className="ml-auto text-[var(--o-accent)]" />}
                   </button>
                 ))}
               </div>
             )}
           </div>
-          {init.mode === "edit" && init.postId && (
-            <button type="button" onClick={() => onDelete(init.postId!)} className="flex h-11 items-center gap-1.5 rounded-[8px] px-3 text-[15px] font-semibold text-[#e5484d] hover:bg-[rgba(229,72,77,.08)]">
+          {editing && init.postId && (
+            <button type="button" disabled={busy} onClick={() => onDelete(init.postId!)} className="flex h-11 items-center gap-1.5 rounded-[8px] px-3 text-[15px] font-semibold text-[#e5484d] hover:bg-[rgba(229,72,77,.08)]">
               <Trash size={16} />
               <span className="hidden sm:inline">Delete post</span>
             </button>
@@ -534,19 +632,44 @@ export function Composer({
                 {!published && <CaretDown size={12} className="text-[var(--o-ink-3)]" />}
               </button>
               {dateOpen && (
-                <div className={cn(menuPanel, "right-0 bottom-12 w-[300px] p-3")}>
-                  <div className="mb-1.5 text-xs text-[var(--o-ink-3)]">Day</div>
+                <div className={cn(menuPanel, "right-0 bottom-12 w-[312px] p-3")}>
+                  <div className="mb-1.5 flex items-center text-xs text-[var(--o-ink-3)]">
+                    Day
+                    <span className="ml-auto flex gap-1">
+                      <button
+                        type="button"
+                        aria-label="Earlier days"
+                        disabled={weekOffset <= 0}
+                        onClick={() => setWeekOffset((w) => Math.max(0, w - 1))}
+                        className="grid size-6 place-items-center rounded-[6px] text-[var(--o-ink-2)] hover:bg-[var(--o-hover)] disabled:opacity-35"
+                      >
+                        <CaretLeft size={12} weight="bold" />
+                      </button>
+                      <button
+                        type="button"
+                        aria-label="Later days"
+                        onClick={() => setWeekOffset((w) => w + 1)}
+                        className="grid size-6 place-items-center rounded-[6px] text-[var(--o-ink-2)] hover:bg-[var(--o-hover)]"
+                      >
+                        <CaretRight size={12} weight="bold" />
+                      </button>
+                    </span>
+                  </div>
                   <div className="grid grid-cols-7 gap-1">
                     {dayOptions.map((d) => {
-                      const on = d.toDateString() === new Date(at.getFullYear(), at.getMonth(), at.getDate()).toDateString();
+                      const on = startOfDay(at).getTime() === d.getTime();
                       return (
                         <button
-                          key={d.toDateString()}
+                          key={d.toISOString()}
                           type="button"
                           onClick={() => {
-                            let h = at.getHours();
-                            if (isPastSlot(d, h)) h = Math.min(21, NOW.getHours() + 1);
-                            setAt(new Date(d.getFullYear(), d.getMonth(), d.getDate(), h, isPastSlot(d, at.getHours()) ? 0 : at.getMinutes()));
+                            let h = at.getUTCHours();
+                            let m = at.getUTCMinutes();
+                            if (isPastSlot(d, h, now)) {
+                              h = Math.min(23, now.getUTCHours() + 1);
+                              m = 0;
+                            }
+                            setAt(wallDate(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), h, m));
                           }}
                           className={cn(
                             "flex h-12 flex-col items-center justify-center rounded-[8px] text-[11px] font-medium",
@@ -554,7 +677,7 @@ export function Composer({
                           )}
                         >
                           {WEEKDAYS_SHORT[weekdayIndex(d)]}
-                          <span className="text-[14px] font-semibold tabular-nums">{d.getDate()}</span>
+                          <span className="text-[14px] font-semibold tabular-nums">{d.getUTCDate()}</span>
                         </button>
                       );
                     })}
@@ -562,14 +685,14 @@ export function Composer({
                   <div className="mt-3 mb-1.5 text-xs text-[var(--o-ink-3)]">Time</div>
                   <div className="flex flex-wrap gap-1">
                     {timeOptions.map((h) => {
-                      const past = isPastSlot(at, h);
-                      const on = at.getHours() === h && at.getMinutes() === 0;
+                      const past = isPastSlot(at, h, now);
+                      const on = at.getUTCHours() === h && at.getUTCMinutes() === 0;
                       return (
                         <button
                           key={h}
                           type="button"
                           disabled={past}
-                          onClick={() => setAt(new Date(at.getFullYear(), at.getMonth(), at.getDate(), h))}
+                          onClick={() => setAt(wallDate(at.getUTCFullYear(), at.getUTCMonth(), at.getUTCDate(), h))}
                           className={cn(
                             "h-8 rounded-[8px] px-2.5 text-[13px] font-medium tabular-nums disabled:opacity-35",
                             on ? "bg-[#171717] text-white" : "bg-[var(--o-fill)] text-[var(--o-ink-2)] hover:bg-[rgba(20,36,52,.08)]",
@@ -580,19 +703,45 @@ export function Composer({
                       );
                     })}
                   </div>
-                  <p className="mt-3 text-xs text-[var(--o-ink-3)]">Slots run {HOURS[0]}:00 – {HOURS[HOURS.length - 1]}:00, in your time zone.</p>
+                  <label className="mt-2 flex items-center gap-2 text-xs text-[var(--o-ink-3)]">
+                    Exact time
+                    <input
+                      type="time"
+                      value={`${String(at.getUTCHours()).padStart(2, "0")}:${String(at.getUTCMinutes()).padStart(2, "0")}`}
+                      onChange={(e) => {
+                        const [h, m] = e.target.value.split(":").map(Number);
+                        if (Number.isFinite(h) && Number.isFinite(m)) setAt(wallDate(at.getUTCFullYear(), at.getUTCMonth(), at.getUTCDate(), h, m));
+                      }}
+                      className="h-8 rounded-[8px] bg-[var(--o-field)] px-2 text-[13px] text-[var(--o-ink)] tabular-nums shadow-[inset_0_0_0_1px_var(--o-line-2)] outline-none focus:shadow-[inset_0_0_0_1px_var(--o-accent),0_0_0_3px_var(--o-accent-tint)]"
+                    />
+                  </label>
+                  <p className="mt-3 text-xs text-[var(--o-ink-3)]">
+                    Times are in {timezone.replace(/_/g, " ")}. The calendar shows {DEFAULT_HOURS.first}:00 – {DEFAULT_HOURS.last}:00 and widens for posts outside it.
+                  </p>
                 </div>
               )}
             </div>
 
+            {published && init.externalUrl && (
+              <a
+                href={init.externalUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="flex h-11 items-center gap-1.5 rounded-[8px] bg-[var(--o-fill)] px-4 text-[15px] font-semibold hover:bg-[rgba(20,36,52,.08)]"
+              >
+                View post
+                <ArrowSquareOut size={15} />
+              </a>
+            )}
+
             {!published && (
               <button
                 type="button"
-                disabled={noChannel || empty}
+                disabled={noChannel || empty || busy}
                 onClick={() => submit("draft")}
                 className="hidden h-11 rounded-[8px] bg-[var(--o-fill)] px-5 text-[15px] font-semibold transition-[background-color,scale] duration-150 hover:bg-[rgba(20,36,52,.08)] active:scale-[0.97] disabled:pointer-events-none disabled:opacity-50 sm:block"
               >
-                Save as draft
+                {editing && init.state === "queue" ? "Move to drafts" : "Save as draft"}
               </button>
             )}
 
@@ -605,12 +754,13 @@ export function Composer({
               <div className="flex h-11 min-w-[180px] overflow-visible rounded-[8px] bg-[#171717] text-white">
                 <button
                   type="button"
-                  disabled={noChannel || empty || anyOver}
-                  onClick={() => submit(init.mode === "edit" ? "update" : "schedule")}
-                  title={anyOver ? "The text is over a channel's limit" : undefined}
-                  className="flex-1 rounded-l-[8px] px-5 text-[15px] font-semibold transition-colors hover:bg-white/10 disabled:cursor-not-allowed disabled:text-white/60 disabled:hover:bg-transparent"
+                  disabled={noChannel || empty || busy || !!blockReason}
+                  onClick={() => submit("schedule")}
+                  title={blockReason}
+                  className="flex flex-1 items-center justify-center gap-2 rounded-l-[8px] px-5 text-[15px] font-semibold transition-colors hover:bg-white/10 disabled:cursor-not-allowed disabled:text-white/60 disabled:hover:bg-transparent"
                 >
-                  {noChannel ? "Select a channel above" : init.mode === "edit" ? "Update" : "Add to calendar"}
+                  {pending && <CircleNotch size={16} className="animate-spin" />}
+                  {primaryLabel}
                 </button>
                 {!noChannel && (
                   <div className="group/caret relative border-l border-white/15">
@@ -621,7 +771,8 @@ export function Composer({
                       <div className="rounded-[12px] bg-white p-2 shadow-[var(--sh-o-menu)]">
                         <button
                           type="button"
-                          disabled={empty || anyOver}
+                          disabled={empty || anyOver || busy || unready.length > 0}
+                          title={anyOver ? "The text is over a channel's limit" : unready.length ? `${unready[0].name} isn't connected` : undefined}
                           onClick={() => submit("now")}
                           className="flex h-11 w-full items-center justify-center gap-2 rounded-[8px] bg-[#d6409f] text-[15px] font-semibold text-white transition-colors hover:bg-[#c2298a] disabled:opacity-50"
                         >
@@ -643,46 +794,37 @@ export function Composer({
 
 /* ---------- Per-network previews ---------- */
 
-function Media({ square }: { square?: boolean }) {
-  return (
-    <div
-      className={cn(
-        "grid place-items-center bg-[linear-gradient(135deg,#8e4ec6,#d6409f_60%,#f76a15)] text-[13px] font-semibold text-white/90",
-        square ? "aspect-square" : "aspect-[16/9]",
-      )}
-    >
-      launch-visual.png
-    </div>
-  );
-}
-
-function Preview({ channel, text, media }: { channel: Channel; text: string; media: boolean }) {
+function Preview({ channel, text, at }: { channel: ChannelView; text: string; at: Date }) {
   const body = text.trim() ? text : "Your post will appear here.";
+  const handle = channel.handle ?? "";
+  if (channel.network === "webhook") {
+    const url = body.match(/https?:\/\/[^\s<>"']+/)?.[0]?.replace(/[.,;:!?)]+$/, "") ?? null;
+    const payload = { text: body, scheduledAt: at.toISOString(), channel: channel.name, url };
+    return (
+      <article className="overflow-hidden rounded-[12px] bg-white shadow-[var(--sh-o-panel)]">
+        <div className="flex items-center gap-2 border-b border-[var(--o-line)] px-4 py-3 text-[13px]">
+          <NetworkGlyph network="webhook" size={16} />
+          <span className="font-semibold">POST</span>
+          <span className="truncate text-[var(--o-ink-3)]">{handle || "your endpoint"}</span>
+        </div>
+        <pre className="overflow-x-auto p-4 font-mono text-[12px] leading-5 break-words whitespace-pre-wrap text-[var(--o-ink-2)]">{JSON.stringify(payload, null, 2)}</pre>
+      </article>
+    );
+  }
   if (channel.network === "linkedin") {
     return (
       <article className="overflow-hidden rounded-[12px] bg-white shadow-[var(--sh-o-panel)]">
         <div className="flex gap-3 p-4 pb-3">
-          <ChannelAvatar channel={channel} size={48} radius={channel.group === "Northwind" ? 8 : 24} />
+          <ChannelAvatar channel={channel} size={48} radius={8} />
           <div className="min-w-0">
             <div className="text-[14px] font-semibold">{channel.name}</div>
-            <div className="truncate text-[12px] text-[#666]">{channel.headline}</div>
+            <div className="truncate text-[12px] text-[#666]">{handle || "LinkedIn"}</div>
             <div className="flex items-center gap-1 text-[12px] text-[#666]">
-              1h · <Globe size={11} />
+              Now · <Globe size={11} />
             </div>
           </div>
         </div>
         <p className="px-4 pb-3 text-[14px] leading-5 break-words whitespace-pre-line text-[#191919]">{body}</p>
-        {media && <Media />}
-        <div className="mx-4 flex items-center gap-1 py-2 text-[12px] text-[#666]">
-          <span className="flex -space-x-1">
-            <span className="grid size-4 place-items-center rounded-full bg-[#378fe9] ring-2 ring-white">
-              <ThumbsUp size={9} weight="fill" className="text-white" />
-            </span>
-            <span className="grid size-4 place-items-center rounded-full bg-[#df704d] ring-2 ring-white">
-              <Sparkle size={9} weight="fill" className="text-white" />
-            </span>
-          </span>
-        </div>
         <div className="mx-4 grid grid-cols-4 border-t border-[#e8e8e8] py-1 text-[13px] font-semibold text-[#666]">
           {[
             { icon: <ThumbsUp size={16} />, label: "Like" },
@@ -706,16 +848,15 @@ function Preview({ channel, text, media }: { channel: Channel; text: string; med
           <span className="rounded-full bg-[linear-gradient(45deg,#f9ce34,#ee2a7b,#6228d7)] p-[2px]">
             <ChannelAvatar channel={channel} size={30} round className="ring-2 ring-white" />
           </span>
-          <span className="text-[13px] font-semibold">{channel.handle.replace("@", "")}</span>
+          <span className="text-[13px] font-semibold">{handle.replace("@", "") || channel.name}</span>
         </div>
-        <Media square />
-        <p className="p-3 text-[13px] leading-5 break-words whitespace-pre-line">
-          <b className="font-semibold">{channel.handle.replace("@", "")}</b> {body}
+        <p className="p-3 pt-0 text-[13px] leading-5 break-words whitespace-pre-line">
+          <b className="font-semibold">{handle.replace("@", "") || channel.name}</b> {body}
         </p>
       </article>
     );
   }
-  // X and the other short-form networks share the post layout.
+  // X, Bluesky, Mastodon, Threads share the short-post layout.
   return (
     <article className="rounded-[12px] bg-white p-4 shadow-[var(--sh-o-panel)]">
       <div className="flex gap-3">
@@ -723,14 +864,9 @@ function Preview({ channel, text, media }: { channel: Channel; text: string; med
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-baseline gap-x-1.5">
             <span className="text-[15px] font-bold">{channel.name}</span>
-            <span className="text-[15px] text-[#71767b]">{channel.handle} · 1h</span>
+            <span className="text-[15px] text-[#71767b]">{handle ? `${handle} · now` : "now"}</span>
           </div>
           <p className="mt-0.5 text-[15px] leading-5 break-words whitespace-pre-line text-[#0f1419]">{body}</p>
-          {media && (
-            <div className="mt-3 overflow-hidden rounded-[16px] border border-[#cfd9de]">
-              <Media />
-            </div>
-          )}
           <div className="mt-3 flex max-w-[360px] justify-between text-[#71767b]">
             <ChatCircle size={17} />
             <Repeat size={17} />
