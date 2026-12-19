@@ -1,0 +1,21 @@
+# Self-host MRKT: every module and the database in one container.
+#   cp .env.example .env   # optional: fill in what you need
+#   docker compose up -d
+# Then open http://localhost:3000/signup to create the owner account.
+services:
+  mrkt:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      # Set to your public https:// URL in production (session cookies become Secure).
+      MRKT_APP_URL: ${MRKT_APP_URL:-http://localhost:3000}
+    volumes:
+      - mrkt-data:/app/data
+
+volumes:
+  mrkt-data:

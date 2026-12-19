@@ -1,6 +1,10 @@
 # MRKT
 
-A self-hosted, open-source marketing stack. Each tool lives in its own folder as a git submodule pointing at the upstream project.
+A self-hosted, open-source marketing suite.
+
+- **`suite/`**: the MRKT app itself, one Next.js app with CRM, email, website and blog, analytics, SEO and social scheduling on one customer record. Start with [`suite/README.md`](suite/README.md).
+- **`research/`**: design notes on the six tools below, which `suite/SITE_SPEC.md` was built from.
+- The six tool folders below are git submodules pointing at the upstream projects, kept as references. MRKT doesn't include their code.
 
 | Area | Tool | Folder | Upstream | License |
 | --- | --- | --- | --- | --- |

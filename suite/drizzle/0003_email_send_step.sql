@@ -1,0 +1,1 @@
+ALTER TABLE `email_sends` ADD `automation_step_id` text;
